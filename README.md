@@ -86,6 +86,9 @@ docker run -d -p 4981:4981 \
   -e RATE_LIMIT_ENABLED=true \
   -e RATE_LIMIT_WINDOW_MS=60000 \
   -e RATE_LIMIT_MAX_REQUESTS=10 \
+  -e GEMINI_MAX_CONCURRENT=1 \
+  -e GEMINI_MIN_GAP_MS=1500 \
+  -e GEMINI_MAX_GAP_MS=4000 \
   -v ./cookies:/home/appuser/.cookies \
   --tmpfs /tmp:rw,size=512m \
   --tmpfs /home/appuser/.cache:rw,size=256m \
@@ -139,6 +142,9 @@ cd gemini-web-to-api
    RATE_LIMIT_ENABLED=true
    RATE_LIMIT_WINDOW_MS=60000
    RATE_LIMIT_MAX_REQUESTS=10
+   GEMINI_MAX_CONCURRENT=1
+   GEMINI_MIN_GAP_MS=1500
+   GEMINI_MAX_GAP_MS=4000
    ```
 
 **Step 3 — Run**
@@ -218,12 +224,16 @@ Image, video and music generation report no token counts.
 | `GEMINI_AUTH_USER`        | ❌ No    | —       | Google account slot from the Gemini URL, e.g. `2` for `/u/2/app` |
 | `GEMINI_REFRESH_INTERVAL` | ❌ No    | `1440`  | Cookie rotation interval in minutes (minimum `10`), see below    |
 | `GEMINI_MAX_RETRIES`      | ❌ No    | `3`     | Max retry attempts when an API call fails                        |
-| `GEMINI_TEMPORARY`        | ❌ No    | `false` | Enable stateless/incognito mode for all requests                 |
+| `GEMINI_TEMPORARY`        | ❌ No    | `false` | Use temporary chats so API requests do not appear in Gemini Web history. When disabled, each API request is saved as a conversation. |
 | `GEMINI_VIDEO_TIMEOUT_MINUTES` | ❌ No | `10` | Minutes a video job may take (maximum `60`); only one video job runs at a time |
 | `GEMINI_COOKIE_API_KEY`   | ❌ No    | —       | Bearer token that enables `POST /admin/cookies`, see below       |
 | `GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS` | ❌ No | `180` | Retry (like the web UI's Redo) when no answer arrives within this many seconds; `0` disables |
 | `GEMINI_STREAM_IDLE_TIMEOUT_SECONDS` | ❌ No | `60` | Retry when the stream goes quiet this long after the answer started; `0` disables |
 | `GEMINI_ERROR_REPLIES`    | ❌ No    | —       | Extra `\|`-separated canned failure replies to retry instead of returning |
+| `GEMINI_MAX_CONCURRENT`   | ❌ No    | `1`     | Inference requests in flight at once; `0` disables the cap          |
+| `GEMINI_CONCURRENCY_WAIT_SECONDS` | ❌ No | `120` | How long a request waits for a free slot before it is rejected |
+| `GEMINI_MIN_GAP_MS`       | ❌ No    | `1500`  | Lower bound of the random pause before each upstream call          |
+| `GEMINI_MAX_GAP_MS`       | ❌ No    | `4000`  | Upper bound of the random pause before each upstream call          |
 | `GEMINI_DEBUG_STREAM`     | ❌ No    | —       | Set to `1` to log every StreamGenerate chunk (for capturing new Gemini Web failure shapes) |
 | `PORT`                    | ❌ No    | `4981`  | Server port                                                      |
 | `RATE_LIMIT_ENABLED`      | ❌ No    | `false` | Enable or disable rate limiting                                  |
@@ -242,6 +252,26 @@ Google may answer with `429`, "unusual traffic" pages or force you to sign in ag
   `RATE_LIMIT_ENABLED=true` with a modest `RATE_LIMIT_MAX_REQUESTS`.
 - If the session starts expiring between rotations (logs show
   `marking client unhealthy`), lower it again or copy a fresh cookie header.
+
+### Avoiding Gemini blocks (`GEMINI_MAX_CONCURRENT`, `GEMINI_MIN_GAP_MS`, `GEMINI_MAX_GAP_MS`)
+
+The rate limiter counts requests per minute. It says nothing about *when* those
+requests land, and Gemini Web reacts to the timing: a fixed cadence is a strong
+bot signal even when the volume is low. Two knobs handle this.
+
+- **`GEMINI_MAX_CONCURRENT` (default `1`)** caps how many inference requests may
+  be in flight at once. Gemini Web rejects parallel requests from one session
+  with `BardErrorInfo code [8 1095]`, so a burst that the per-minute limiter
+  allows can still fail upstream. Extra requests wait for a slot up to
+  `GEMINI_CONCURRENCY_WAIT_SECONDS` and are then rejected with `429` and the
+  error code `concurrency_limit`.
+- **`GEMINI_MIN_GAP_MS` / `GEMINI_MAX_GAP_MS` (default `1500` / `4000`)** put a
+  random pause in front of every upstream call. The gap is drawn from that range
+  and measured from the **end** of the previous request, so a slow answer does
+  not shorten the quiet period. Set both to `0` to disable the pacing.
+
+The concurrency limit runs before the pacer, so only one request is ever inside
+the pacer at a time and the spacing needs no queue of its own.
 
 ### Updating cookies from a browser extension (`GEMINI_COOKIE_API_KEY`)
 
