@@ -52,6 +52,34 @@ func HealthCheck(c fiber.Ctx) error {
 	})
 }
 
+// Guard is the middleware chain that guards the inference endpoints. It is
+// created once and shared by all protocol groups, so the cap and the pacing
+// apply across the whole server and not per route group.
+type Guard []any
+
+// NewInferenceGuard builds the middleware chain that guards the inference
+// endpoints: a cap on the requests in flight and the pacing that spaces the
+// upstream calls out. The concurrency limit runs before the pacer, so only one
+// request is ever inside the pacer and the spacing needs no queue of its own.
+func NewInferenceGuard(cfg *configs.Config, log *zap.Logger) Guard {
+	var handlers Guard
+	if cfg.Gemini.MaxConcurrent > 0 {
+		handlers = append(handlers, concurrencyLimit(
+			cfg.Gemini.MaxConcurrent,
+			time.Duration(cfg.Gemini.ConcurrencyWaitSeconds)*time.Second,
+			log,
+		))
+	}
+	if cfg.Gemini.MaxGapMs > 0 {
+		pacer := newRequestPacer(
+			time.Duration(cfg.Gemini.MinGapMs)*time.Millisecond,
+			time.Duration(cfg.Gemini.MaxGapMs)*time.Millisecond,
+		)
+		handlers = append(handlers, pacer.pacingDelay)
+	}
+	return handlers
+}
+
 // Register404Handler registers the 404 handler for unmatched routes
 // This must be called AFTER all other routes are registered
 func Register404Handler(app *fiber.App) {
