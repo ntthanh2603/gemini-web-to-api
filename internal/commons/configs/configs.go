@@ -46,6 +46,18 @@ type GeminiConfig struct {
 	// by browser extensions to push a fresh session. When empty the route is
 	// not registered at all.
 	CookieAPIKey string
+	// MaxConcurrent caps inference requests in flight. Gemini Web rejects
+	// parallel requests from one session as bot traffic, so this keeps the
+	// session looking like ordinary human use. 0 disables the cap.
+	MaxConcurrent int
+	// ConcurrencyWaitSeconds is how long a request waits for a free slot
+	// before it is rejected.
+	ConcurrencyWaitSeconds int
+	// MinGapMs and MaxGapMs bound a random pause taken before a request is
+	// sent upstream. A fixed cadence looks automated; a jittered one does
+	// not. 0 disables the gap.
+	MinGapMs int
+	MaxGapMs int
 }
 
 type ClaudeConfig struct {
@@ -80,6 +92,14 @@ const (
 	defaultGeminiFirstResponseTimeoutSeconds = 180
 	defaultGeminiStreamIdleTimeoutSeconds    = 60
 	defaultLogLevel                          = "info"
+	// A fixed request cadence is what makes Gemini Web treat a session as
+	// bot traffic. The pause between upstream calls is therefore randomised
+	// inside this window instead of being a fixed interval.
+	defaultGeminiMinGapMs = 1500
+	defaultGeminiMaxGapMs = 4000
+	// One request at a time keeps a single cookie session looking human.
+	defaultGeminiMaxConcurrent          = 1
+	defaultGeminiConcurrencyWaitSeconds = 120
 )
 
 func New() (*Config, error) {
@@ -131,6 +151,19 @@ func New() (*Config, error) {
 		if n, err := strconv.Atoi(cfg.Gemini.AuthUser); err != nil || n < 0 {
 			return nil, fmt.Errorf("invalid GEMINI_AUTH_USER value: %q (must be a non-negative account slot)", cfg.Gemini.AuthUser)
 		}
+	}
+	cfg.Gemini.MaxConcurrent = getEnvInt("GEMINI_MAX_CONCURRENT", defaultGeminiMaxConcurrent)
+	if cfg.Gemini.MaxConcurrent < 0 {
+		cfg.Gemini.MaxConcurrent = 0
+	}
+	cfg.Gemini.ConcurrencyWaitSeconds = getEnvInt("GEMINI_CONCURRENCY_WAIT_SECONDS", defaultGeminiConcurrencyWaitSeconds)
+	if cfg.Gemini.ConcurrencyWaitSeconds < 0 {
+		cfg.Gemini.ConcurrencyWaitSeconds = 0
+	}
+	cfg.Gemini.MinGapMs = max(getEnvInt("GEMINI_MIN_GAP_MS", defaultGeminiMinGapMs), 0)
+	cfg.Gemini.MaxGapMs = max(getEnvInt("GEMINI_MAX_GAP_MS", defaultGeminiMaxGapMs), 0)
+	if cfg.Gemini.MaxGapMs < cfg.Gemini.MinGapMs {
+		cfg.Gemini.MaxGapMs = cfg.Gemini.MinGapMs
 	}
 
 	// Validate configuration
