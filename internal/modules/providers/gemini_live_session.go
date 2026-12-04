@@ -51,6 +51,9 @@ func applySetCookies(header string, cookies []*http.Cookie) (string, bool) {
 		if ck == nil || ck.Name == "" {
 			continue
 		}
+		if blockedCookieNames[ck.Name] {
+			continue
+		}
 		old, exists := values[ck.Name]
 		deleted := ck.MaxAge < 0 || (!ck.Expires.IsZero() && ck.Expires.Before(now))
 		switch {
@@ -75,7 +78,7 @@ func applySetCookies(header string, cookies []*http.Cookie) (string, bool) {
 			parts = append(parts, name+"="+value)
 		}
 	}
-	return strings.Join(parts, "; "), changed
+	return stripBlockedCookies(strings.Join(parts, "; ")), changed
 }
 
 // cookieHeaderChanges returns the cookies that turn header before into header
