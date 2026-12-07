@@ -11,6 +11,7 @@ import (
 	utils "gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/openai/dto"
 	"gemini-web-to-api/internal/modules/providers"
+	"gemini-web-to-api/internal/server"
 
 	"github.com/gofiber/fiber/v3"
 	"go.uber.org/zap"
@@ -144,7 +145,7 @@ func (h *OpenAIController) HandleChatCompletions(c fiber.Ctx) error {
 		c.Set("Connection", "keep-alive")
 		c.Set("X-Accel-Buffering", "no")
 
-		c.RequestCtx().SetBodyStreamWriter(func(w *bufio.Writer) {
+		server.SetBodyStreamWriter(c, func(w *bufio.Writer) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 
