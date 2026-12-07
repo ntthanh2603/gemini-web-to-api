@@ -964,14 +964,14 @@ func generatedImageHTTPClient(cookieHeader string) *http.Client {
 // usercontent.google.com) carry the main session cookies. Sending the wrong
 // set breaks the signature chain (HTTP 403).
 func splitScopedCookies(cookieHeader string) (mainSet, osidSet string) {
-	pairs := strings.Split(cookieHeader, "; ")
 	var goPairs, ucPairs []string
-	for _, p := range pairs {
-		name := p
-		if idx := strings.Index(p, "="); idx >= 0 {
-			name = p[:idx]
+	for _, p := range strings.Split(cookieHeader, ";") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
 		}
-		switch name {
+		name, _, _ := strings.Cut(p, "=")
+		switch strings.TrimSpace(name) {
 		case "OSID", "__Secure-OSID":
 			ucPairs = append(ucPairs, p)
 		default:
@@ -982,11 +982,40 @@ func splitScopedCookies(cookieHeader string) (mainSet, osidSet string) {
 }
 
 // scopedCookieForHost picks the cookie set a real browser would send to host.
+// A host outside Google's media domains gets no cookies at all.
 func scopedCookieForHost(host, mainSet, osidSet string) string {
-	if strings.HasSuffix(host, "googleusercontent.com") && !strings.HasSuffix(host, "usercontent.google.com") {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if !isTrustedGoogleMediaHost(host) {
+		return ""
+	}
+	if host == "googleusercontent.com" || strings.HasSuffix(host, ".googleusercontent.com") {
 		return osidSet
 	}
 	return mainSet
+}
+
+// downloadChainHTTPClient follows the redirects of one download-chain hop. Like
+// generatedImageHTTPClient it refuses to leave Google's media hosts, and it
+// re-scopes the cookies for every redirect target, so a redirect from a
+// google.com host to a googleusercontent.com one never carries the session.
+func downloadChainHTTPClient(mainSet, osidSet string) *http.Client {
+	return &http.Client{
+		Timeout: 2 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many generated-image redirects")
+			}
+			if req.URL.Scheme != "https" || !isTrustedGoogleMediaHost(req.URL.Hostname()) {
+				return fmt.Errorf("refusing generated-image redirect to untrusted host")
+			}
+			req.Header.Del("Cookie")
+			if scoped := scopedCookieForHost(req.URL.Hostname(), mainSet, osidSet); scoped != "" {
+				req.Header.Set("Cookie", scoped)
+			}
+			req.Header.Set("Referer", "https://gemini.google.com/")
+			return nil
+		},
+	}
 }
 
 // buildDownloadEntryURL appends the web UI's download markers to a generated
@@ -1011,22 +1040,25 @@ func buildDownloadEntryURL(rawURL, authUser string) (string, error) {
 // target host, matching browser behavior.
 func (c *Client) downloadGeneratedImageChain(ctx context.Context, entryURL, cookieHeader string) (string, error) {
 	mainSet, osidSet := splitScopedCookies(cookieHeader)
+	client := downloadChainHTTPClient(mainSet, osidSet)
 	url := entryURL
 	for hop := 0; hop < 8; hop++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return "", err
 		}
+		// Every hop's URL comes from the previous hop's body: never send the
+		// session to a host outside Google's media domains.
+		if req.URL.Scheme != "https" || !isTrustedGoogleMediaHost(req.URL.Hostname()) {
+			return "", fmt.Errorf("download chain hop %d points to an untrusted host", hop)
+		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
 		req.Header.Set("Referer", "https://gemini.google.com/")
-		// Scope cookies per hop host, matching browser behavior; the scoped set
-		// is re-applied to redirects by generatedImageHTTPClient, mirroring how
-		// curl -L re-sends the same header along a redirect chain.
-		scoped := scopedCookieForHost(req.URL.Hostname(), mainSet, osidSet)
-		if scoped != "" {
+		// Scope cookies per hop host, matching browser behavior; redirects are
+		// re-scoped by downloadChainHTTPClient.
+		if scoped := scopedCookieForHost(req.URL.Hostname(), mainSet, osidSet); scoped != "" {
 			req.Header.Set("Cookie", scoped)
 		}
-		client := generatedImageHTTPClient(scoped)
 		resp, err := client.Do(req)
 		if err != nil {
 			return "", err

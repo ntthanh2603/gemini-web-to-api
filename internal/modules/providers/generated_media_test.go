@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -206,5 +207,39 @@ func TestBuildDownloadEntryURLAddsWebUIDownloadMarkers(t *testing.T) {
 	}
 	if got, _ = buildDownloadEntryURL("https://lh3.googleusercontent.com/gg-dl/abc", ""); strings.Contains(got, "authuser") {
 		t.Fatalf("no account slot must not add authuser: %q", got)
+	}
+}
+
+func TestDownloadChainNeverSendsCookiesOutsideGoogle(t *testing.T) {
+	if got := scopedCookieForHost("evil.example", "SID=x", "OSID=a"); got != "" {
+		t.Fatalf("cookies for an untrusted host = %q, want none", got)
+	}
+	if got := scopedCookieForHost("googleusercontent.com.evil.example", "SID=x", "OSID=a"); got != "" {
+		t.Fatalf("cookies for a look-alike host = %q, want none", got)
+	}
+
+	c := &Client{}
+	if _, err := c.downloadGeneratedImageChain(context.Background(), "https://evil.example/gg-dl/abc", "SID=x"); err == nil ||
+		!strings.Contains(err.Error(), "untrusted host") {
+		t.Fatalf("untrusted entry URL: err = %v, want an untrusted-host error", err)
+	}
+}
+
+func TestDownloadChainRedirectRescopesCookies(t *testing.T) {
+	client := downloadChainHTTPClient("SID=x", "OSID=a")
+	via := []*http.Request{httptest.NewRequest(http.MethodGet, "https://work.fife.usercontent.google.com/rd-gg-dl/a", nil)}
+
+	toMedia := httptest.NewRequest(http.MethodGet, "https://lh3.googleusercontent.com/rd-gg-dl/b", nil)
+	toMedia.Header.Set("Cookie", "SID=x")
+	if err := client.CheckRedirect(toMedia, via); err != nil {
+		t.Fatal(err)
+	}
+	if got := toMedia.Header.Get("Cookie"); got != "OSID=a" {
+		t.Fatalf("cookie on redirect to the media host = %q, want only the OSID pair", got)
+	}
+
+	toEvil := httptest.NewRequest(http.MethodGet, "https://evil.example/x", nil)
+	if err := client.CheckRedirect(toEvil, via); err == nil {
+		t.Fatal("redirect to an untrusted host was allowed")
 	}
 }
