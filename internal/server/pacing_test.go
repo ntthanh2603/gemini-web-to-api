@@ -34,10 +34,15 @@ func TestRequestPacerGapCountsFromPreviousEnd(t *testing.T) {
 		t.Fatalf("expected no delay after a long idle period, got %v", d)
 	}
 
-	// A request that just ended enforces the full gap.
-	p.markEnd(time.Now())
-	if d := p.nextDelay(time.Now()); d < 100*time.Millisecond {
-		t.Fatalf("delay %v is shorter than the gap", d)
+	// A request that just ended enforces the full gap. One fixed instant is
+	// used for both calls, so the clock moving between them cannot shorten it.
+	now := time.Now()
+	p.markEnd(now)
+	if d := p.nextDelay(now); d != 100*time.Millisecond {
+		t.Fatalf("delay %v, want the full 100ms gap", d)
+	}
+	if d := p.nextDelay(now.Add(40 * time.Millisecond)); d != 60*time.Millisecond {
+		t.Fatalf("delay 40ms after the end = %v, want 60ms", d)
 	}
 }
 
