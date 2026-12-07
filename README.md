@@ -190,6 +190,7 @@ Your Gemini Web To API is running at `http://localhost:4981` 🎉
 - 🎵 **Music Generation**: Gemini Web's music tool through `client.audio.speech` (OpenAI) and `-music` models (Gemini)
 - 🔢 **Token usage estimates**: Chat endpoints report plausible `usage` counts, streaming included, even though Gemini Web usually sends none — see [Token usage reporting](#token-usage-reporting)
 - 🧹 **Clean Output**: Web-UI citation artifacts (`[cite: N]`, `[cite: N, M]`, `[cite_start]` and `?code_reference` / `?code_stdout` code-fence suffixes) are stripped from response text on every endpoint
+- 🛠️ **Tool Calling**: OpenAI `tools`, Claude `tools` and Gemini `functionDeclarations` work through a prompt bridge, so agent apps can run their own tools (shell, files, git) — see [Tool calling](#tool-calling-agent-apps-shell-git-files)
 - 🧱 **JSON Responses**: OpenAI `response_format` (`json_object` / `json_schema`) is asked for in the prompt, fenced or prose-wrapped replies are cleaned, and one repair attempt is made before falling back to the raw text
 
 See [Image generation and image inputs](docs/image-generation.md) for tested examples, limitations and security guidance.
@@ -425,6 +426,61 @@ Gemini Web has no JSON mode, so this is best-effort:
   reply without a tool call carries its JSON in the bridge's `content`; when the
   model calls a tool, the tool call is returned unchanged and JSON mode is
   skipped, so a tool call is never re-asked for JSON.
+
+### Tool calling (agent apps: shell, git, files)
+
+Gemini never runs commands itself, through this bridge or anywhere else. An
+agent app that wants it to "run `git`" declares its own tools in the request;
+the bridge passes them to Gemini and returns the model's choice as a standard
+tool call; the **app** then runs the command on its own machine and sends the
+result back in the next request.
+
+| Protocol | Send tools as | Tool calls come back as |
+| --- | --- | --- |
+| OpenAI (`/openai/v1/chat/completions`) | `tools` (type `function`) | `message.tool_calls`, `finish_reason: "tool_calls"` |
+| Claude (`/claude/v1/messages`) | `tools` | `tool_use` content blocks, `stop_reason: "tool_use"` |
+| Gemini (`/gemini/v1beta/...:generateContent`) | `tools[].functionDeclarations` | `functionCall` parts |
+
+```json
+{
+  "model": "gemini-3.6-flash",
+  "messages": [{"role": "user", "content": "Show me the last commit."}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "run_shell",
+      "description": "Run a shell command on the user's computer and return its output",
+      "parameters": {
+        "type": "object",
+        "properties": {"command": {"type": "string"}},
+        "required": ["command"]
+      }
+    }
+  }]
+}
+```
+
+How it works and what to expect (OpenAI-compatible chat):
+
+- Gemini Web has no native function calling, so the tool list is written into
+  the prompt and Gemini is asked to answer with one JSON object: either tool
+  calls or a plain reply.
+- `tool_choice` accepts `auto` (the default), `none`, `required` and a named
+  function.
+- A tool call is checked before it is returned: the name must be one of your
+  tools and every `required` argument must be set. An unusable reply is sent
+  back to Gemini with a note on what was wrong, up to 3 attempts in all, and
+  then the request fails with HTTP `502` (`api_error`). A broken tool call never
+  reaches the client as plain text.
+- With `stream: true`, tool calls arrive after Gemini has finished its answer,
+  each in one chunk, rather than token by token.
+
+**"I do not have shell / terminal access"**: if the model answers like this, it
+received no tools. Make sure the app sends a non-empty `tools` array to this
+provider: turn on tool / function calling (often called "agent mode") for the
+custom provider, and set it up as an OpenAI-compatible provider with the base
+URL `http://<host>:4981/openai/v1`. Some apps only send tools to their built-in
+providers; a proxy cannot change that.
 
 ### OpenAI SDK (Python)
 
