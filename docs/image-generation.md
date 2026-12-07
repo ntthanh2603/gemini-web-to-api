@@ -7,7 +7,7 @@ This fork adds working extraction and authenticated downloading of images genera
 - Text-to-image through the OpenAI-compatible `POST /openai/v1/images/generations` endpoint.
 - Image input through OpenAI-compatible chat messages.
 - Multiple reference images in a single chat request.
-- Generated-image output as `b64_json`.
+- Generated-image output as `b64_json` (the default when `response_format` is omitted), or with `response_format: "url"` as a `data:` URL carrying the same bytes.
 - Generated-image links in chat responses.
 
 > Gemini Web is an undocumented interface. Available image models and internal response layouts may change without notice.
@@ -157,6 +157,8 @@ Gemini Web does not place every generated image in ordinary response text. Gener
 4. Returns portable base64 bytes through `b64_json`.
 
 The authenticated download is deliberately performed inside the provider. Sending a raw Google-hosted URL to an unauthenticated client commonly results in HTTP `403`.
+
+For the same reason `/images/generations` never returns Google's own URL. OpenAI documents `url` as the default `response_format`, but here the default is `b64_json`; `response_format: "url"` returns `data:<type>;base64,...`, built from the downloaded bytes.
 
 ## Tested behavior
 

@@ -3,10 +3,12 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -240,18 +242,20 @@ func (s *OpenAIService) CreateImageGeneration(ctx context.Context, req dto.Image
 	}
 
 	imagePrompt := buildImageGenerationPrompt(prompt, req.Size)
-	wantB64 := strings.EqualFold(req.ResponseFormat, "b64_json")
-	opts := []providers.GenerateOption{}
+	// response_format defaults to b64_json. OpenAI documents url as the
+	// default, but this bridge has no public image host and Gemini's preview
+	// URL only opens with the server's session (302, 302, then 403 for anyone
+	// else), so url must be asked for and is served as a data: URL. Both are
+	// built from the downloaded bytes.
+	wantB64 := !strings.EqualFold(strings.TrimSpace(req.ResponseFormat), "url")
+	opts := []providers.GenerateOption{providers.WithGeneratedImageDownload(true)}
 	if req.Model != "" {
 		opts = append(opts, providers.WithModel(req.Model))
-	}
-	if wantB64 {
-		opts = append(opts, providers.WithGeneratedImageDownload(true))
 	}
 
 	data := make([]dto.ImageGenerationData, 0, n)
 	for len(data) < n {
-		response, err := s.client.GenerateContent(ctx, imagePrompt, opts...)
+		response, err := s.generate(ctx, imagePrompt, opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -270,14 +274,9 @@ func (s *OpenAIService) CreateImageGeneration(ctx context.Context, req dto.Image
 			if len(data) >= n {
 				break
 			}
-			item := dto.ImageGenerationData{RevisedPrompt: prompt}
-			if wantB64 {
-				if image.B64JSON == "" {
-					return nil, fmt.Errorf("provider returned image metadata without image bytes")
-				}
-				item.B64JSON = image.B64JSON
-			} else {
-				item.URL = image.URL
+			item, err := imageItem(image, prompt, wantB64)
+			if err != nil {
+				return nil, err
 			}
 			data = append(data, item)
 		}
@@ -287,6 +286,39 @@ func (s *OpenAIService) CreateImageGeneration(ctx context.Context, req dto.Image
 		Created: time.Now().Unix(),
 		Data:    data,
 	}, nil
+}
+
+// imageItem shapes one generated image for the OpenAI response, from the bytes
+// the provider downloaded: b64_json as the base64 itself, url as a data: URL.
+func imageItem(image providers.Image, revisedPrompt string, wantB64 bool) (dto.ImageGenerationData, error) {
+	if image.B64JSON == "" {
+		return dto.ImageGenerationData{}, fmt.Errorf("provider returned image metadata without image bytes")
+	}
+	item := dto.ImageGenerationData{RevisedPrompt: revisedPrompt}
+	if wantB64 {
+		item.B64JSON = image.B64JSON
+		return item, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(image.B64JSON)
+	if err != nil {
+		return dto.ImageGenerationData{}, fmt.Errorf("decode downloaded image: %w", err)
+	}
+	item.URL = buildDataURL(image.MimeType, raw)
+	return item, nil
+}
+
+// buildDataURL returns raw as a data: URL. The type is sniffed from the bytes,
+// because the provider records image/png even for the JPEGs Gemini often
+// serves; the recorded type is only used when the bytes are not recognised.
+func buildDataURL(mimeType string, raw []byte) string {
+	sniffed := http.DetectContentType(raw)
+	if !strings.HasPrefix(sniffed, "image/") {
+		sniffed = strings.TrimSpace(strings.Split(mimeType, ";")[0])
+		if !strings.HasPrefix(sniffed, "image/") {
+			sniffed = "application/octet-stream"
+		}
+	}
+	return "data:" + sniffed + ";base64," + base64.StdEncoding.EncodeToString(raw)
 }
 
 func buildImageGenerationPrompt(prompt, size string) string {
