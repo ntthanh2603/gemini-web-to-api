@@ -46,10 +46,15 @@ func TestMergeCookieHeadersPreservesFullSessionAndOverridesAuth(t *testing.T) {
 		"NID=rollout; __Secure-1PSID=old; SIDCC=account",
 		"__Secure-1PSID=new; __Secure-1PSIDTS=fresh",
 	)
-	for _, want := range []string{"NID=rollout", "SIDCC=account", "__Secure-1PSID=new", "__Secure-1PSIDTS=fresh"} {
+	// NID is dropped on purpose: Gemini Web's abuse filter rejects a request
+	// that carries it, while the page and model discovery still work.
+	for _, want := range []string{"SIDCC=account", "__Secure-1PSID=new", "__Secure-1PSIDTS=fresh"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("merged cookies %q missing %q", got, want)
 		}
+	}
+	if strings.Contains(got, "NID=") {
+		t.Fatalf("blocked NID cookie survived the merge: %q", got)
 	}
 	if strings.Contains(got, "__Secure-1PSID=old") {
 		t.Fatalf("old auth cookie survived override: %q", got)
