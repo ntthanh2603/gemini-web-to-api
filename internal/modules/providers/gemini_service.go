@@ -1870,6 +1870,28 @@ func cleanCookie(v string) string {
 	return v
 }
 
+// blockedCookieNames are cookies Google must not send back to Gemini. NID
+// carries a per-browser token that Gemini Web's abuse filter rejects with
+// "your computer or network may be sending automated queries", which fails
+// every generate call while the page and model discovery still work.
+var blockedCookieNames = map[string]bool{"NID": true}
+
+func stripBlockedCookies(header string) string {
+	pairs := make([]string, 0)
+	for _, pair := range strings.Split(header, ";") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		name, _, ok := strings.Cut(pair, "=")
+		if ok && blockedCookieNames[strings.TrimSpace(name)] {
+			continue
+		}
+		pairs = append(pairs, pair)
+	}
+	return strings.Join(pairs, "; ")
+}
+
 func mergeCookieHeaders(headers ...string) string {
 	values := make(map[string]string)
 	order := make([]string, 0)
@@ -1878,6 +1900,9 @@ func mergeCookieHeaders(headers ...string) string {
 			name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
 			name = strings.TrimSpace(name)
 			if !ok || name == "" {
+				continue
+			}
+			if blockedCookieNames[name] {
 				continue
 			}
 			if _, exists := values[name]; !exists {

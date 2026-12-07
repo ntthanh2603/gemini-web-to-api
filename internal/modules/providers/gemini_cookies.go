@@ -163,7 +163,7 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	// header also replaces GEMINI_COOKIES as the base of later refreshes, or
 	// the next one would bring back the old SID/SAPISID next to the new pair.
 	c.mu.Lock()
-	c.configuredCookieHeader = header
+	c.configuredCookieHeader = stripBlockedCookies(header)
 	if probe != nil {
 		// The probe's header already carries the cookies Google set while
 		// checking the session; start later refreshes from it.
@@ -332,7 +332,7 @@ func (c *Client) loadPushedSession() (pushedSession, bool) {
 // place of GEMINI_COOKIES.
 func (c *Client) usePushedSession(pushed pushedSession) {
 	c.mu.Lock()
-	c.configuredCookieHeader = pushed.CookieHeader
+	c.configuredCookieHeader = stripBlockedCookies(pushed.CookieHeader)
 	c.mu.Unlock()
 
 	c.cookies.mu.Lock()

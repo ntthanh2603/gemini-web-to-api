@@ -86,6 +86,9 @@ docker run -d -p 4981:4981 \
   -e RATE_LIMIT_ENABLED=true \
   -e RATE_LIMIT_WINDOW_MS=60000 \
   -e RATE_LIMIT_MAX_REQUESTS=10 \
+  -e GEMINI_MAX_CONCURRENT=1 \
+  -e GEMINI_MIN_GAP_MS=1500 \
+  -e GEMINI_MAX_GAP_MS=4000 \
   -v ./cookies:/home/appuser/.cookies \
   --tmpfs /tmp:rw,size=512m \
   --tmpfs /home/appuser/.cache:rw,size=256m \
@@ -139,6 +142,9 @@ cd gemini-web-to-api
    RATE_LIMIT_ENABLED=true
    RATE_LIMIT_WINDOW_MS=60000
    RATE_LIMIT_MAX_REQUESTS=10
+   GEMINI_MAX_CONCURRENT=1
+   GEMINI_MIN_GAP_MS=1500
+   GEMINI_MAX_GAP_MS=4000
    ```
 
 **Step 3 — Run**
@@ -184,6 +190,7 @@ Your Gemini Web To API is running at `http://localhost:4981` 🎉
 - 🎵 **Music Generation**: Gemini Web's music tool through `client.audio.speech` (OpenAI) and `-music` models (Gemini)
 - 🔢 **Token usage estimates**: Chat endpoints report plausible `usage` counts, streaming included, even though Gemini Web usually sends none — see [Token usage reporting](#token-usage-reporting)
 - 🧹 **Clean Output**: Web-UI citation artifacts (`[cite: N]`, `[cite: N, M]`, `[cite_start]` and `?code_reference` / `?code_stdout` code-fence suffixes) are stripped from response text on every endpoint
+- 🛠️ **Tool Calling**: OpenAI `tools`, Claude `tools` and Gemini `functionDeclarations` work through a prompt bridge, so agent apps can run their own tools (shell, files, git) — see [Tool calling](#tool-calling-agent-apps-shell-git-files)
 - 🧱 **JSON Responses**: OpenAI `response_format` (`json_object` / `json_schema`) is asked for in the prompt, fenced or prose-wrapped replies are cleaned, and one repair attempt is made before falling back to the raw text
 
 See [Image generation and image inputs](docs/image-generation.md) for tested examples, limitations and security guidance.
@@ -218,12 +225,16 @@ Image, video and music generation report no token counts.
 | `GEMINI_AUTH_USER`        | ❌ No    | —       | Google account slot from the Gemini URL, e.g. `2` for `/u/2/app` |
 | `GEMINI_REFRESH_INTERVAL` | ❌ No    | `1440`  | Cookie rotation interval in minutes (minimum `10`), see below    |
 | `GEMINI_MAX_RETRIES`      | ❌ No    | `3`     | Max retry attempts when an API call fails                        |
-| `GEMINI_TEMPORARY`        | ❌ No    | `false` | Enable stateless/incognito mode for all requests                 |
+| `GEMINI_TEMPORARY`        | ❌ No    | `false` | Use temporary chats so API requests do not appear in Gemini Web history. When disabled, each API request is saved as a conversation. |
 | `GEMINI_VIDEO_TIMEOUT_MINUTES` | ❌ No | `10` | Minutes a video job may take (maximum `60`); only one video job runs at a time |
 | `GEMINI_COOKIE_API_KEY`   | ❌ No    | —       | Bearer token that enables `POST /admin/cookies`, see below       |
 | `GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS` | ❌ No | `180` | Retry (like the web UI's Redo) when no answer arrives within this many seconds; `0` disables |
 | `GEMINI_STREAM_IDLE_TIMEOUT_SECONDS` | ❌ No | `60` | Retry when the stream goes quiet this long after the answer started; `0` disables |
 | `GEMINI_ERROR_REPLIES`    | ❌ No    | —       | Extra `\|`-separated canned failure replies to retry instead of returning |
+| `GEMINI_MAX_CONCURRENT`   | ❌ No    | `0`     | Inference requests in flight at once (`1` recommended); `0` disables the cap |
+| `GEMINI_CONCURRENCY_WAIT_SECONDS` | ❌ No | `120` | How long a request waits for a free slot before it is rejected |
+| `GEMINI_MIN_GAP_MS`       | ❌ No    | `0`     | Lower bound of the random pause before each upstream call          |
+| `GEMINI_MAX_GAP_MS`       | ❌ No    | `0`     | Upper bound of the random pause before each upstream call; `0` disables the pacing |
 | `GEMINI_DEBUG_STREAM`     | ❌ No    | —       | Set to `1` to log every StreamGenerate chunk (for capturing new Gemini Web failure shapes) |
 | `PORT`                    | ❌ No    | `4981`  | Server port                                                      |
 | `RATE_LIMIT_ENABLED`      | ❌ No    | `false` | Enable or disable rate limiting                                  |
@@ -242,6 +253,30 @@ Google may answer with `429`, "unusual traffic" pages or force you to sign in ag
   `RATE_LIMIT_ENABLED=true` with a modest `RATE_LIMIT_MAX_REQUESTS`.
 - If the session starts expiring between rotations (logs show
   `marking client unhealthy`), lower it again or copy a fresh cookie header.
+
+### Avoiding Gemini blocks (`GEMINI_MAX_CONCURRENT`, `GEMINI_MIN_GAP_MS`, `GEMINI_MAX_GAP_MS`)
+
+The rate limiter counts requests per minute. It says nothing about *when* those
+requests land, and Gemini Web reacts to the timing: a fixed cadence is a strong
+bot signal even when the volume is low. Two knobs handle this. Both are off by
+default; the examples above turn them on with the recommended values.
+
+- **`GEMINI_MAX_CONCURRENT` (recommended `1`)** caps how many inference requests may
+  be in flight at once. Gemini Web rejects parallel requests from one session
+  with `BardErrorInfo code [8 1095]`, so a burst that the per-minute limiter
+  allows can still fail upstream. Extra requests wait for a slot up to
+  `GEMINI_CONCURRENCY_WAIT_SECONDS` and are then rejected with `429` and the
+  error code `concurrency_limit`.
+- **`GEMINI_MIN_GAP_MS` / `GEMINI_MAX_GAP_MS` (recommended `1500` / `4000`)** put a
+  random pause in front of every upstream call. The gap is drawn from that range
+  and measured from the **end** of the previous request, so a slow answer does
+  not shorten the quiet period. Set both to `0` to disable the pacing.
+
+Only inference requests (the `POST` endpoints that ask Gemini for an answer) are
+capped and paced; model lists, job status polls and file downloads are not. A
+streamed answer keeps its slot until the stream ends. The concurrency limit runs
+before the pacer, so with `GEMINI_MAX_CONCURRENT=1` only one request is ever
+inside the pacer and the spacing needs no queue of its own.
 
 ### Updating cookies from a browser extension (`GEMINI_COOKIE_API_KEY`)
 
@@ -391,6 +426,61 @@ Gemini Web has no JSON mode, so this is best-effort:
   reply without a tool call carries its JSON in the bridge's `content`; when the
   model calls a tool, the tool call is returned unchanged and JSON mode is
   skipped, so a tool call is never re-asked for JSON.
+
+### Tool calling (agent apps: shell, git, files)
+
+Gemini never runs commands itself, through this bridge or anywhere else. An
+agent app that wants it to "run `git`" declares its own tools in the request;
+the bridge passes them to Gemini and returns the model's choice as a standard
+tool call; the **app** then runs the command on its own machine and sends the
+result back in the next request.
+
+| Protocol | Send tools as | Tool calls come back as |
+| --- | --- | --- |
+| OpenAI (`/openai/v1/chat/completions`) | `tools` (type `function`) | `message.tool_calls`, `finish_reason: "tool_calls"` |
+| Claude (`/claude/v1/messages`) | `tools` | `tool_use` content blocks, `stop_reason: "tool_use"` |
+| Gemini (`/gemini/v1beta/...:generateContent`) | `tools[].functionDeclarations` | `functionCall` parts |
+
+```json
+{
+  "model": "gemini-3.6-flash",
+  "messages": [{"role": "user", "content": "Show me the last commit."}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "run_shell",
+      "description": "Run a shell command on the user's computer and return its output",
+      "parameters": {
+        "type": "object",
+        "properties": {"command": {"type": "string"}},
+        "required": ["command"]
+      }
+    }
+  }]
+}
+```
+
+How it works and what to expect (OpenAI-compatible chat):
+
+- Gemini Web has no native function calling, so the tool list is written into
+  the prompt and Gemini is asked to answer with one JSON object: either tool
+  calls or a plain reply.
+- `tool_choice` accepts `auto` (the default), `none`, `required` and a named
+  function.
+- A tool call is checked before it is returned: the name must be one of your
+  tools and every `required` argument must be set. An unusable reply is sent
+  back to Gemini with a note on what was wrong, up to 3 attempts in all, and
+  then the request fails with HTTP `502` (`api_error`). A broken tool call never
+  reaches the client as plain text.
+- With `stream: true`, tool calls arrive after Gemini has finished its answer,
+  each in one chunk, rather than token by token.
+
+**"I do not have shell / terminal access"**: if the model answers like this, it
+received no tools. Make sure the app sends a non-empty `tools` array to this
+provider: turn on tool / function calling (often called "agent mode") for the
+custom provider, and set it up as an OpenAI-compatible provider with the base
+URL `http://<host>:4981/openai/v1`. Some apps only send tools to their built-in
+providers; a proxy cannot change that.
 
 ### OpenAI SDK (Python)
 
