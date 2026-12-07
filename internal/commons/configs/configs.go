@@ -92,13 +92,13 @@ const (
 	defaultGeminiFirstResponseTimeoutSeconds = 180
 	defaultGeminiStreamIdleTimeoutSeconds    = 60
 	defaultLogLevel                          = "info"
-	// A fixed request cadence is what makes Gemini Web treat a session as
-	// bot traffic. The pause between upstream calls is therefore randomised
-	// inside this window instead of being a fixed interval.
-	defaultGeminiMinGapMs = 1500
-	defaultGeminiMaxGapMs = 4000
-	// One request at a time keeps a single cookie session looking human.
-	defaultGeminiMaxConcurrent          = 1
+	// The concurrency cap and the pacing are off by default, so upgrading
+	// does not change how requests are handled. The README and .env.example
+	// suggest GEMINI_MAX_CONCURRENT=1 and a 1500-4000 ms gap for a session
+	// that Gemini Web starts treating as bot traffic.
+	defaultGeminiMinGapMs               = 0
+	defaultGeminiMaxGapMs               = 0
+	defaultGeminiMaxConcurrent          = 0
 	defaultGeminiConcurrencyWaitSeconds = 120
 )
 

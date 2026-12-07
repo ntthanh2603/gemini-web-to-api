@@ -230,10 +230,10 @@ Image, video and music generation report no token counts.
 | `GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS` | ❌ No | `180` | Retry (like the web UI's Redo) when no answer arrives within this many seconds; `0` disables |
 | `GEMINI_STREAM_IDLE_TIMEOUT_SECONDS` | ❌ No | `60` | Retry when the stream goes quiet this long after the answer started; `0` disables |
 | `GEMINI_ERROR_REPLIES`    | ❌ No    | —       | Extra `\|`-separated canned failure replies to retry instead of returning |
-| `GEMINI_MAX_CONCURRENT`   | ❌ No    | `1`     | Inference requests in flight at once; `0` disables the cap          |
+| `GEMINI_MAX_CONCURRENT`   | ❌ No    | `0`     | Inference requests in flight at once (`1` recommended); `0` disables the cap |
 | `GEMINI_CONCURRENCY_WAIT_SECONDS` | ❌ No | `120` | How long a request waits for a free slot before it is rejected |
-| `GEMINI_MIN_GAP_MS`       | ❌ No    | `1500`  | Lower bound of the random pause before each upstream call          |
-| `GEMINI_MAX_GAP_MS`       | ❌ No    | `4000`  | Upper bound of the random pause before each upstream call          |
+| `GEMINI_MIN_GAP_MS`       | ❌ No    | `0`     | Lower bound of the random pause before each upstream call          |
+| `GEMINI_MAX_GAP_MS`       | ❌ No    | `0`     | Upper bound of the random pause before each upstream call; `0` disables the pacing |
 | `GEMINI_DEBUG_STREAM`     | ❌ No    | —       | Set to `1` to log every StreamGenerate chunk (for capturing new Gemini Web failure shapes) |
 | `PORT`                    | ❌ No    | `4981`  | Server port                                                      |
 | `RATE_LIMIT_ENABLED`      | ❌ No    | `false` | Enable or disable rate limiting                                  |
@@ -257,21 +257,25 @@ Google may answer with `429`, "unusual traffic" pages or force you to sign in ag
 
 The rate limiter counts requests per minute. It says nothing about *when* those
 requests land, and Gemini Web reacts to the timing: a fixed cadence is a strong
-bot signal even when the volume is low. Two knobs handle this.
+bot signal even when the volume is low. Two knobs handle this. Both are off by
+default; the examples above turn them on with the recommended values.
 
-- **`GEMINI_MAX_CONCURRENT` (default `1`)** caps how many inference requests may
+- **`GEMINI_MAX_CONCURRENT` (recommended `1`)** caps how many inference requests may
   be in flight at once. Gemini Web rejects parallel requests from one session
   with `BardErrorInfo code [8 1095]`, so a burst that the per-minute limiter
   allows can still fail upstream. Extra requests wait for a slot up to
   `GEMINI_CONCURRENCY_WAIT_SECONDS` and are then rejected with `429` and the
   error code `concurrency_limit`.
-- **`GEMINI_MIN_GAP_MS` / `GEMINI_MAX_GAP_MS` (default `1500` / `4000`)** put a
+- **`GEMINI_MIN_GAP_MS` / `GEMINI_MAX_GAP_MS` (recommended `1500` / `4000`)** put a
   random pause in front of every upstream call. The gap is drawn from that range
   and measured from the **end** of the previous request, so a slow answer does
   not shorten the quiet period. Set both to `0` to disable the pacing.
 
-The concurrency limit runs before the pacer, so only one request is ever inside
-the pacer at a time and the spacing needs no queue of its own.
+Only inference requests (the `POST` endpoints that ask Gemini for an answer) are
+capped and paced; model lists, job status polls and file downloads are not. A
+streamed answer keeps its slot until the stream ends. The concurrency limit runs
+before the pacer, so with `GEMINI_MAX_CONCURRENT=1` only one request is ever
+inside the pacer and the spacing needs no queue of its own.
 
 ### Updating cookies from a browser extension (`GEMINI_COOKIE_API_KEY`)
 

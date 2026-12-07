@@ -22,7 +22,7 @@ func TestInferenceGuardCapsConcurrency(t *testing.T) {
 	app := fiber.New()
 	var inFlight, peak int32
 	guard := NewInferenceGuard(cfg, zap.NewNop())
-	app.Get("/v1/test", guard[0], append(guard[1:], func(c fiber.Ctx) error {
+	app.Post("/v1/test", guard[0], append(guard[1:], func(c fiber.Ctx) error {
 		cur := atomic.AddInt32(&inFlight, 1)
 		for {
 			old := atomic.LoadInt32(&peak)
@@ -39,7 +39,7 @@ func TestInferenceGuardCapsConcurrency(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		go func() {
 			defer func() { done <- struct{}{} }()
-			if _, err := app.Test(httptest.NewRequest("GET", "/v1/test", nil)); err != nil {
+			if _, err := app.Test(httptest.NewRequest("POST", "/v1/test", nil)); err != nil {
 				t.Errorf("request failed: %v", err)
 			}
 		}()
@@ -62,16 +62,16 @@ func TestInferenceGuardPacesRequests(t *testing.T) {
 
 	app := fiber.New()
 	guard := NewInferenceGuard(cfg, zap.NewNop())
-	app.Get("/v1/test", guard[0], append(guard[1:], func(c fiber.Ctx) error {
+	app.Post("/v1/test", guard[0], append(guard[1:], func(c fiber.Ctx) error {
 		return c.SendString("ok")
 	})...)
 
-	if _, err := app.Test(httptest.NewRequest("GET", "/v1/test", nil)); err != nil {
+	if _, err := app.Test(httptest.NewRequest("POST", "/v1/test", nil)); err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 
 	start := time.Now()
-	if _, err := app.Test(httptest.NewRequest("GET", "/v1/test", nil)); err != nil {
+	if _, err := app.Test(httptest.NewRequest("POST", "/v1/test", nil)); err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
@@ -106,15 +106,15 @@ func TestInferenceGuardIsSharedAcrossGroups(t *testing.T) {
 	}
 
 	openai := app.Group("/openai")
-	openai.Get("/v1/test", guard[0], append(guard[1:], handler)...)
+	openai.Post("/v1/test", guard[0], append(guard[1:], handler)...)
 	claude := app.Group("/claude")
-	claude.Get("/v1/test", guard[0], append(guard[1:], handler)...)
+	claude.Post("/v1/test", guard[0], append(guard[1:], handler)...)
 
 	done := make(chan struct{})
 	for _, path := range []string{"/openai/v1/test", "/claude/v1/test"} {
 		go func(p string) {
 			defer func() { done <- struct{}{} }()
-			if _, err := app.Test(httptest.NewRequest("GET", p, nil)); err != nil {
+			if _, err := app.Test(httptest.NewRequest("POST", p, nil)); err != nil {
 				t.Errorf("request failed: %v", err)
 			}
 		}(path)
