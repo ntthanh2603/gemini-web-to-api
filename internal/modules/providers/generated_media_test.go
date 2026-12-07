@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -134,5 +135,111 @@ func TestReadGeneratedImageBodyRejectsOversize(t *testing.T) {
 	}
 	if len(body) <= maxGeneratedImageBytes {
 		t.Fatal("test fixture was not oversized")
+	}
+}
+
+func TestExtractGeneratedImagesReadsImageIDAndToleratesMissingSlot(t *testing.T) {
+	// Real Gemini Web responses carry the image_generation_content id at
+	// imageNode[1][0]; it is what the full-size download RPC needs.
+	meta := []interface{}{nil, float64(1), "generated.png", "https://lh3.googleusercontent.com/generated-image", nil, "image/png"}
+	otherMeta := []interface{}{nil, float64(1), "second.png", "https://lh3.googleusercontent.com/second-image", nil, "image/png"}
+	withID := []interface{}{[]interface{}{nil, nil, nil, meta}, []interface{}{"0_1050", 0}}
+	withoutID := []interface{}{[]interface{}{nil, nil, nil, otherMeta}}
+	slot := make([]interface{}, 8)
+	slot[7] = []interface{}{[]interface{}{withID, withoutID}}
+	candidate := make([]interface{}, 13)
+	candidate[12] = slot
+
+	got := extractGeneratedImages(candidate)
+	if len(got) != 2 {
+		t.Fatalf("expected two generated images, got %d", len(got))
+	}
+	if got[0].ImageID != "0_1050" {
+		t.Fatalf("image id not read: %q", got[0].ImageID)
+	}
+	if got[1].ImageID != "" {
+		t.Fatalf("missing id slot must not panic or invent an id: %q", got[1].ImageID)
+	}
+}
+
+func TestScopedCookieForHostFollowsBrowserDomainRules(t *testing.T) {
+	main := "SID=x; __Secure-1PSID=y"
+	osid := "OSID=a; __Secure-OSID=b"
+	cases := map[string]string{
+		"lh3.googleusercontent.com":           osid,
+		"work.fife.usercontent.google.com":    main,
+		"lh3.google.com":                      main,
+		"contribution.usercontent.google.com": main,
+	}
+	for host, want := range cases {
+		if got := scopedCookieForHost(host, main, osid); got != want {
+			t.Errorf("scopedCookieForHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
+func TestSplitScopedCookiesSeparatesOSIDPair(t *testing.T) {
+	header := "SID=x; OSID=a; __Secure-1PSID=y; __Secure-OSID=b; NID=c"
+	main, osid := splitScopedCookies(header)
+	if osid != "OSID=a; __Secure-OSID=b" {
+		t.Fatalf("osid set = %q", osid)
+	}
+	for _, want := range []string{"SID=x", "__Secure-1PSID=y", "NID=c"} {
+		if !strings.Contains(main, want) {
+			t.Fatalf("main set %q missing %q", main, want)
+		}
+	}
+	if strings.Contains(main, "OSID") {
+		t.Fatalf("main set must not contain OSID cookies: %q", main)
+	}
+}
+
+func TestBuildDownloadEntryURLAddsWebUIDownloadMarkers(t *testing.T) {
+	got, err := buildDownloadEntryURL("https://lh3.googleusercontent.com/gg-dl/abc", "6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got, "https://lh3.googleusercontent.com/gg-dl/abc=d-I?") {
+		t.Fatalf("entry url missing =d-I marker: %q", got)
+	}
+	if !strings.Contains(got, "alr=yes") || !strings.Contains(got, "authuser=6") {
+		t.Fatalf("entry url missing alr/authuser: %q", got)
+	}
+	if got, _ = buildDownloadEntryURL("https://lh3.googleusercontent.com/gg-dl/abc", ""); strings.Contains(got, "authuser") {
+		t.Fatalf("no account slot must not add authuser: %q", got)
+	}
+}
+
+func TestDownloadChainNeverSendsCookiesOutsideGoogle(t *testing.T) {
+	if got := scopedCookieForHost("evil.example", "SID=x", "OSID=a"); got != "" {
+		t.Fatalf("cookies for an untrusted host = %q, want none", got)
+	}
+	if got := scopedCookieForHost("googleusercontent.com.evil.example", "SID=x", "OSID=a"); got != "" {
+		t.Fatalf("cookies for a look-alike host = %q, want none", got)
+	}
+
+	c := &Client{}
+	if _, err := c.downloadGeneratedImageChain(context.Background(), "https://evil.example/gg-dl/abc", "SID=x"); err == nil ||
+		!strings.Contains(err.Error(), "untrusted host") {
+		t.Fatalf("untrusted entry URL: err = %v, want an untrusted-host error", err)
+	}
+}
+
+func TestDownloadChainRedirectRescopesCookies(t *testing.T) {
+	client := downloadChainHTTPClient("SID=x", "OSID=a")
+	via := []*http.Request{httptest.NewRequest(http.MethodGet, "https://work.fife.usercontent.google.com/rd-gg-dl/a", nil)}
+
+	toMedia := httptest.NewRequest(http.MethodGet, "https://lh3.googleusercontent.com/rd-gg-dl/b", nil)
+	toMedia.Header.Set("Cookie", "SID=x")
+	if err := client.CheckRedirect(toMedia, via); err != nil {
+		t.Fatal(err)
+	}
+	if got := toMedia.Header.Get("Cookie"); got != "OSID=a" {
+		t.Fatalf("cookie on redirect to the media host = %q, want only the OSID pair", got)
+	}
+
+	toEvil := httptest.NewRequest(http.MethodGet, "https://evil.example/x", nil)
+	if err := client.CheckRedirect(toEvil, via); err == nil {
+		t.Fatal("redirect to an untrusted host was allowed")
 	}
 }
