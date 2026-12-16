@@ -403,17 +403,19 @@ type ImageGenerationData struct {
 	RevisedPrompt string `json:"revised_prompt,omitempty"`
 }
 
-// VideoGenerationRequest starts an asynchronous text-to-video job. It is
+// VideoGenerationRequest starts an asynchronous video job. It is
 // accepted as JSON or as multipart/form-data (what the OpenAI SDK sends).
 // Size accepts "1280x720" (default) or "720x1280"; AspectRatio accepts
 // "16:9" or "9:16". Seconds is accepted for SDK compatibility and ignored:
 // Gemini Web decides the clip length.
 type VideoGenerationRequest struct {
-	Model       string `json:"model,omitempty" form:"model"`
-	Prompt      string `json:"prompt" form:"prompt"`
-	Size        string `json:"size,omitempty" form:"size"`
-	Seconds     string `json:"seconds,omitempty" form:"seconds"`
-	AspectRatio string `json:"aspect_ratio,omitempty" form:"aspect_ratio"`
+	// Only multipart file uploads are supported. Detect JSON references rather than ignoring them.
+	InputReference json.RawMessage `json:"input_reference,omitempty" form:"-" swaggerignore:"true"`
+	Model          string          `json:"model,omitempty" form:"model"`
+	Prompt         string          `json:"prompt" form:"prompt"`
+	Size           string          `json:"size,omitempty" form:"size"`
+	Seconds        string          `json:"seconds,omitempty" form:"seconds"`
+	AspectRatio    string          `json:"aspect_ratio,omitempty" form:"aspect_ratio"`
 }
 
 // Video mirrors the OpenAI Videos API object, plus Gemini-specific fields.

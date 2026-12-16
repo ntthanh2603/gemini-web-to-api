@@ -2,9 +2,14 @@ package openai
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
 	"time"
 
 	models "gemini-web-to-api/internal/commons/models"
@@ -237,9 +242,48 @@ func videoRequestError(c fiber.Ctx, err error) error {
 	return openAIRequestError(c, err)
 }
 
-// HandleCreateVideo starts a text-to-video job
+// Read the file before Fiber releases the request. Never pass a file header to the worker.
+func videoReference(c fiber.Ctx, req dto.VideoGenerationRequest) (*providers.InputFile, error) {
+	invalid := &providers.VideoValidationError{Message: "input_reference must be one multipart PNG or JPEG file (up to 16 megapixels)"}
+	if len(req.InputReference) != 0 || c.Request().PostArgs().Has("input_reference") {
+		return nil, invalid
+	}
+	if len(c.Request().Header.MultipartFormBoundary()) == 0 {
+		return nil, nil
+	}
+	form, err := c.MultipartForm()
+	if err != nil || len(form.Value["input_reference"]) != 0 {
+		return nil, invalid
+	}
+	if len(form.File) == 0 {
+		return nil, nil
+	}
+	files := form.File["input_reference"]
+	if len(form.File) != 1 || len(files) != 1 || files[0].Size > fiber.DefaultBodyLimit {
+		return nil, invalid
+	}
+	file, err := files[0].Open()
+	if err != nil {
+		return nil, invalid
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, invalid
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || (format != "png" && format != "jpeg") || int64(cfg.Width)*int64(cfg.Height) > 16_000_000 {
+		return nil, invalid
+	}
+	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+		return nil, invalid
+	}
+	return &providers.InputFile{Name: "reference." + format, MimeType: "image/" + format, Data: data}, nil
+}
+
+// HandleCreateVideo starts a video job
 // @Summary Create video (OpenAI Videos API)
-// @Description Starts an asynchronous text-to-video job using Gemini Web's Videos tool. Accepts JSON or multipart/form-data. Poll the job, then download its content.
+// @Description Starts an asynchronous video job using Gemini Web's Videos tool. Accepts JSON or multipart/form-data with one optional input_reference PNG or JPEG file. Poll the job, then download its content.
 // @Tags OpenAI
 // @Accept json
 // @Accept mpfd
@@ -254,10 +298,11 @@ func (h *OpenAIController) HandleCreateVideo(c fiber.Ctx) error {
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(utils.ErrorToResponse(fmt.Errorf("invalid request body: %w", err), "invalid_request_error"))
 	}
-	if form, err := c.MultipartForm(); err == nil && len(form.File["input_reference"]) > 0 {
-		return c.Status(fiber.StatusBadRequest).JSON(utils.ErrorToResponse(errors.New("input_reference is not supported; only text-to-video is available"), "invalid_request_error"))
+	reference, err := videoReference(c, req)
+	if err != nil {
+		return videoRequestError(c, err)
 	}
-	video, err := h.service.CreateVideo(req)
+	video, err := h.service.CreateVideo(req, reference)
 	if err != nil {
 		h.log.Warn("CreateVideo failed", zap.Error(err), zap.String("model", req.Model))
 		return videoRequestError(c, err)
