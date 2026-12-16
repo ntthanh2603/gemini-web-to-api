@@ -157,7 +157,7 @@ func TestGenerateVideoSubmitsOncePollsAndDownloads(t *testing.T) {
 			return respond("application/json", conversationTestBody("Your video is ready!", polls >= 2))
 		case r.URL.Host == "contribution.usercontent.google.com":
 			if r.Header.Get("Cookie") != "session=test-cookie" || r.URL.Query().Get("authuser") != "2" {
-				t.Fatal("download must carry the Gemini session cookie and account slot")
+				return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody, Request: r}, nil
 			}
 			return respond("video/mp4", string(mp4))
 		}
@@ -165,7 +165,7 @@ func TestGenerateVideoSubmitsOncePollsAndDownloads(t *testing.T) {
 		return nil, nil
 	})
 
-	client := &Client{at: "test-token", cookieHeader: "session=test-cookie", cachedModels: generationTestModels(),
+	client := &Client{at: "test-token", cookieHeader: "session=test-cookie; OSID=media; __Secure-OSID=secure", cachedModels: generationTestModels(),
 		language: "en", authUser: "2", log: zap.NewNop(), maxRetries: 3, defaultTemporary: true}
 	result, err := client.GenerateVideo(context.Background(), VideoRequest{Prompt: "A cat", Model: "gemini-pro", Aspect: VideoAspectLandscape}, time.Millisecond)
 	if err != nil {
@@ -244,6 +244,33 @@ func TestGenerateVideoReportsQuotaWithoutPolling(t *testing.T) {
 	var videoErr *VideoError
 	if !errors.As(err, &videoErr) || videoErr.Code != VideoErrorQuota {
 		t.Fatalf("expected quota error, got %v", err)
+	}
+}
+
+func TestVideoDownloadScopesCookiesOnEveryHop(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	const main, media = "SID=session", "OSID=media; __Secure-OSID=secure"
+	const cdn = "https://lh3.googleusercontent.com/clip"
+	for _, start := range []string{testVideoDownloadURL, cdn} {
+		hops := 0
+		http.DefaultTransport = generationTestTransport(func(r *http.Request) (*http.Response, error) {
+			hops++
+			want, next := main, cdn
+			if r.URL.Host == "lh3.googleusercontent.com" {
+				want, next = media, testVideoDownloadURL
+			}
+			if r.Header.Get("Cookie") != want {
+				return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody, Request: r}, nil
+			}
+			if hops == 1 {
+				return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {next}}, Body: http.NoBody, Request: r}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("\x00\x00\x00\x0cftypisom")), Request: r}, nil
+		})
+		if _, err := (&Client{}).downloadGeneratedVideo(t.Context(), start, main+"; "+media); err != nil || hops != 2 {
+			t.Fatalf("download via %s: %d hops, %v", start, hops, err)
+		}
 	}
 }
 

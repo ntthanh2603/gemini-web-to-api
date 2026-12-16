@@ -556,7 +556,8 @@ func (c *Client) downloadGeneratedVideo(ctx context.Context, rawURL, cookieHeade
 	if !trustedMediaURL(rawURL) {
 		return nil, fmt.Errorf("refusing generated-video download from untrusted host")
 	}
-	client := generatedImageHTTPClient(cookieHeader)
+	mainSet, osidSet := splitScopedCookies(cookieHeader)
+	client := downloadChainHTTPClient(mainSet, osidSet)
 	client.Timeout = generatedVideoDownloadTime
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -564,8 +565,8 @@ func (c *Client) downloadGeneratedVideo(ctx context.Context, rawURL, cookieHeade
 	}
 	request.Header.Set("User-Agent", DefaultHeaders["User-Agent"])
 	request.Header.Set("Referer", "https://gemini.google.com/")
-	if cookieHeader != "" {
-		request.Header.Set("Cookie", cookieHeader)
+	if scoped := scopedCookieForHost(request.URL.Hostname(), mainSet, osidSet); scoped != "" {
+		request.Header.Set("Cookie", scoped)
 	}
 	response, err := client.Do(request)
 	if err != nil {
