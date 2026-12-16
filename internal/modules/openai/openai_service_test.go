@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -82,10 +85,14 @@ func TestOpenAIToolBridgeParsing(t *testing.T) {
 func newVideoTestApp(t *testing.T, release chan struct{}) *fiber.App {
 	t.Helper()
 	client := providers.NewVideoTestClient([]providers.ModelInfo{{ID: "gemini-pro"}},
-		func(ctx context.Context, prompt, model string, aspect providers.VideoAspectRatio) (*providers.VideoResult, error) {
-			<-release
+		func(ctx context.Context, req providers.VideoRequest) (*providers.VideoResult, error) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			return &providers.VideoResult{Video: providers.Video{MimeType: "video/mp4", Width: 1280, Height: 720, Duration: 9.99},
-				Data: []byte("mp4-bytes"), ConversationID: "c_test", Model: model}, nil
+				Data: []byte("mp4-bytes"), ConversationID: "c_test", Model: req.Model}, nil
 		})
 	t.Cleanup(func() { _ = client.Close() })
 	app := fiber.New()
@@ -165,9 +172,88 @@ func TestVideosAPIMatchesOpenAISDK(t *testing.T) {
 	}
 }
 
+func TestVideosAPIReference(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 4, 3))
+	var p, j, oversized bytes.Buffer
+	if err := png.Encode(&p, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(&j, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(&oversized, image.NewGray(image.Rect(0, 0, 4001, 4000))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		files [][]byte
+		mime  string
+	}{
+		{"PNG", [][]byte{p.Bytes()}, "image/png"},
+		{"JPEG", [][]byte{j.Bytes()}, "image/jpeg"},
+		{"empty", [][]byte{nil}, ""},
+		{"oversized", [][]byte{oversized.Bytes()}, ""},
+		{"truncated", [][]byte{p.Bytes()[:p.Len()-12]}, ""},
+		{"invalid", [][]byte{[]byte("not an image")}, ""},
+		{"multiple", [][]byte{p.Bytes(), j.Bytes()}, ""},
+		{"field", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := make(chan providers.VideoRequest, 1)
+			client := providers.NewVideoTestClient([]providers.ModelInfo{{ID: "gemini-pro"}}, func(ctx context.Context, req providers.VideoRequest) (*providers.VideoResult, error) {
+				got <- req
+				return &providers.VideoResult{}, nil
+			})
+			defer client.Close()
+			app := fiber.New()
+			NewOpenAIController(NewOpenAIService(client, zap.NewNop()), zap.NewNop()).Register(app.Group("/openai/v1"))
+			var body bytes.Buffer
+			w := multipart.NewWriter(&body)
+			_ = w.WriteField("prompt", "animate")
+			if tc.files == nil {
+				_ = w.WriteField("input_reference", "https://example.org/image.png")
+			}
+			for _, data := range tc.files {
+				part, err := w.CreateFormFile("input_reference", "untrusted.bin")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = part.Write(data)
+			}
+			_ = w.Close()
+			req := httptest.NewRequest(http.MethodPost, "/openai/v1/videos", &body)
+			req.Header.Set("Content-Type", w.FormDataContentType())
+			status, resp := doVideoRequest(t, app, req)
+			if tc.mime == "" {
+				if status != http.StatusBadRequest || len(client.ListVideoJobs()) != 0 {
+					t.Fatalf("invalid image created a job: %d %s", status, resp)
+				}
+				return
+			}
+			if status != http.StatusOK {
+				t.Fatalf("%d %s", status, resp)
+			}
+			select {
+			case job := <-got:
+				ref := job.Reference
+				if job.Prompt != "animate" || ref == nil || ref.MimeType != tc.mime || !bytes.Equal(ref.Data, tc.files[0]) {
+					t.Fatal("worker lost reference or prompt")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("video worker did not run")
+			}
+		})
+	}
+}
+
 func TestVideosAPIRejectsInvalidRequests(t *testing.T) {
 	app := newVideoTestApp(t, make(chan struct{}))
-	for _, body := range []string{`{"prompt":""}`, `{"prompt":"A cat","size":"640x480"}`, `{"prompt":"A cat","model":"unknown"}`} {
+	for _, body := range []string{
+		`{"prompt":""}`,
+		`{"prompt":"A cat","size":"640x480"}`,
+		`{"prompt":"A cat","model":"unknown"}`,
+		`{"prompt":"A cat","input_reference":"data:image/png;base64,AA=="}`,
+	} {
 		req := httptest.NewRequest(http.MethodPost, "/openai/v1/videos", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if status, resp := doVideoRequest(t, app, req); status != http.StatusBadRequest {

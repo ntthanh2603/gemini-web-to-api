@@ -44,6 +44,19 @@ curl http://localhost:4981/openai/v1/videos/VIDEO_ID            # poll every ~10
 curl -o cat.mp4 http://localhost:4981/openai/v1/videos/VIDEO_ID/content
 ```
 
+For image-to-video, send one PNG or JPEG file as `input_reference` with the prompt:
+
+```bash
+curl http://localhost:4981/openai/v1/videos \
+  -F 'prompt=Animate the scene with a slow camera pan' \
+  -F 'input_reference=@scene.png' -F 'size=1280x720'
+```
+
+Use multipart, not a URL or a JSON field. Keep the image at or below 16 megapixels
+and the entire request under the server's 4 MiB body limit. The bridge uploads the
+image to Gemini before submitting the video. Gemini controls how closely the
+result follows the reference; the first frame may differ. Poll and download as above.
+
 A video object looks like:
 
 ```json
@@ -130,5 +143,5 @@ A failed job carries a code (OpenAI `error.code`; Gemini `error.status`):
 - One video job at a time per server; jobs live in memory and are lost on restart.
 - Finished jobs and their MP4 are kept for one hour (at most 20 jobs).
 - Video is 1280x720 or 720x1280, about 10 seconds, with audio, as decided by Gemini.
-- Text-to-video only: no image/video input, duration, resolution or multiple-video controls.
+- The Google GenAI endpoint remains text-only. Neither API accepts video input or controls duration, resolution or the number of videos.
 - The API has no authentication of its own; keep the server on localhost or put it behind your own auth.

@@ -13,6 +13,7 @@ import (
 
 	"gemini-web-to-api/internal/commons/configs"
 
+	"github.com/imroc/req/v3"
 	"go.uber.org/zap"
 )
 
@@ -166,7 +167,7 @@ func TestGenerateVideoSubmitsOncePollsAndDownloads(t *testing.T) {
 
 	client := &Client{at: "test-token", cookieHeader: "session=test-cookie", cachedModels: generationTestModels(),
 		language: "en", authUser: "2", log: zap.NewNop(), maxRetries: 3, defaultTemporary: true}
-	result, err := client.GenerateVideo(context.Background(), "A cat", "gemini-pro", VideoAspectLandscape, time.Millisecond)
+	result, err := client.GenerateVideo(context.Background(), VideoRequest{Prompt: "A cat", Model: "gemini-pro", Aspect: VideoAspectLandscape}, time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +176,54 @@ func TestGenerateVideoSubmitsOncePollsAndDownloads(t *testing.T) {
 	}
 	if result.ConversationID != "c_test" || string(result.Data) != string(mp4) || result.Video.Width != 1280 {
 		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
+func TestGenerateVideoReference(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, failUpload := range []bool{true, false} {
+		file := InputFile{Name: "reference.png", MimeType: "image/png", Data: []byte("image bytes")}
+		client := &Client{httpClient: req.C(), at: "test", cookieHeader: "c", cachedModels: generationTestModels(), language: "en", log: zap.NewNop()}
+		uploads, generates := 0, 0
+		client.httpClient.GetClient().Transport = generationTestTransport(func(r *http.Request) (*http.Response, error) {
+			resp := &http.Response{StatusCode: 200, Header: make(http.Header), Body: http.NoBody, Request: r}
+			if r.Method == http.MethodOptions {
+				return resp, nil
+			}
+			if r.URL.String() == EndpointUpload {
+				resp.Header.Set("X-Goog-Upload-URL", EndpointUpload+"/test")
+				return resp, nil
+			}
+			uploads++
+			data, _ := io.ReadAll(r.Body)
+			if string(data) != string(file.Data) || r.Header.Get("Content-Type") != file.MimeType {
+				t.Fatal("incorrect image upload")
+			}
+			if failUpload {
+				resp.StatusCode = http.StatusBadRequest
+			} else {
+				resp.Body = io.NopCloser(strings.NewReader("file-id"))
+			}
+			return resp, nil
+		})
+		http.DefaultTransport = generationTestTransport(func(r *http.Request) (*http.Response, error) {
+			generates++
+			var outer, inner []any
+			if json.Unmarshal([]byte(r.FormValue("f.req")), &outer) != nil || json.Unmarshal([]byte(outer[1].(string)), &inner) != nil {
+				t.Fatal("invalid StreamGenerate payload")
+			}
+			message := inner[0].([]any)
+			files, _ := json.Marshal(message[3])
+			if string(files) != `[[["file-id"],"reference.png"]]` || message[0] != "animate" || message[9] == nil || inner[49] != float64(11) {
+				t.Fatalf("missing video or reference: %v", message)
+			}
+			return nil, errors.New("stop after submission")
+		})
+		_, err := client.GenerateVideo(context.Background(), VideoRequest{Prompt: "animate", Reference: &file, Aspect: VideoAspectPortrait}, time.Millisecond)
+		if err == nil || uploads != 1 || (failUpload && generates != 0) || (!failUpload && generates != 1) {
+			t.Fatalf("failUpload=%v uploads=%d generates=%d err=%v", failUpload, uploads, generates, err)
+		}
 	}
 }
 
@@ -191,7 +240,7 @@ func TestGenerateVideoReportsQuotaWithoutPolling(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body))), Request: r}, nil
 	})
 	client := &Client{at: "test-token", cookieHeader: "c", cachedModels: generationTestModels(), language: "en", log: zap.NewNop()}
-	_, err := client.GenerateVideo(context.Background(), "A cat", "", VideoAspectLandscape, time.Millisecond)
+	_, err := client.GenerateVideo(context.Background(), VideoRequest{Prompt: "A cat", Aspect: VideoAspectLandscape}, time.Millisecond)
 	var videoErr *VideoError
 	if !errors.As(err, &videoErr) || videoErr.Code != VideoErrorQuota {
 		t.Fatalf("expected quota error, got %v", err)
@@ -221,8 +270,8 @@ type fakeVideoRun struct {
 	err     error
 }
 
-func (f *fakeVideoRun) generate(ctx context.Context, prompt, model string, aspect VideoAspectRatio) (*VideoResult, error) {
-	f.model, f.aspect = model, aspect
+func (f *fakeVideoRun) generate(ctx context.Context, req VideoRequest) (*VideoResult, error) {
+	f.model, f.aspect = req.Model, req.Aspect
 	select {
 	case <-f.release:
 	case <-ctx.Done():
@@ -231,7 +280,7 @@ func (f *fakeVideoRun) generate(ctx context.Context, prompt, model string, aspec
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &VideoResult{Video: Video{MimeType: "video/mp4", Width: 720, Height: 1280, Duration: 9.99}, Data: []byte("mp4"), ConversationID: "c_test", Model: model}, nil
+	return &VideoResult{Video: Video{MimeType: "video/mp4", Width: 720, Height: 1280, Duration: 9.99}, Data: []byte("mp4"), ConversationID: "c_test", Model: req.Model}, nil
 }
 
 func waitForVideoJob(t *testing.T, c *Client, id, status string) VideoJob {
@@ -277,11 +326,11 @@ func TestVideoJobLifecycle(t *testing.T) {
 	c := NewVideoTestClient([]ModelInfo{{ID: "gemini-flash"}, {ID: "gemini-pro"}}, run.generate)
 	defer c.videoJobStore().close()
 
-	job, err := c.StartVideoJob(" A cat ", "veo-3.0-generate-001", VideoAspectPortrait)
+	job, err := c.StartVideoJob(VideoRequest{Prompt: " A cat ", Model: "veo-3.0-generate-001", Aspect: VideoAspectPortrait})
 	if err != nil || job.Status != VideoJobInProgress || job.Prompt != "A cat" || job.Model != "gemini-flash" || job.Size() != "720x1280" {
 		t.Fatalf("job=%#v err=%v", job, err)
 	}
-	if _, err := c.StartVideoJob("Another", "", VideoAspectLandscape); !errors.Is(err, ErrVideoBusy) {
+	if _, err := c.StartVideoJob(VideoRequest{Prompt: "Another"}); !errors.Is(err, ErrVideoBusy) {
 		t.Fatalf("concurrent job must be rejected, got %v", err)
 	}
 	if _, _, err := c.VideoJobContent(job.ID); !errors.Is(err, ErrVideoNotReady) {
@@ -315,7 +364,7 @@ func TestVideoJobFailureKeepsProviderError(t *testing.T) {
 	close(run.release)
 	c := NewVideoTestClient([]ModelInfo{{ID: "gemini-pro"}}, run.generate)
 	defer c.videoJobStore().close()
-	job, err := c.StartVideoJob("A cat", "gemini-pro", VideoAspectLandscape)
+	job, err := c.StartVideoJob(VideoRequest{Prompt: "A cat", Model: "gemini-pro"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,11 +378,11 @@ func TestVideoJobValidation(t *testing.T) {
 	c := NewVideoTestClient([]ModelInfo{{ID: "gemini-pro"}}, (&fakeVideoRun{release: make(chan struct{})}).generate)
 	defer c.videoJobStore().close()
 	var validationErr *VideoValidationError
-	if _, err := c.StartVideoJob("  ", "", VideoAspectLandscape); !errors.As(err, &validationErr) {
+	if _, err := c.StartVideoJob(VideoRequest{Prompt: "  "}); !errors.As(err, &validationErr) {
 		t.Fatalf("empty prompt accepted: %v", err)
 	}
 	var modelErr *ModelSelectionError
-	if _, err := c.StartVideoJob("A cat", "unknown-model", VideoAspectLandscape); !errors.As(err, &modelErr) {
+	if _, err := c.StartVideoJob(VideoRequest{Prompt: "A cat", Model: "unknown-model"}); !errors.As(err, &modelErr) {
 		t.Fatalf("unknown model accepted: %v", err)
 	}
 	for _, tc := range []struct {

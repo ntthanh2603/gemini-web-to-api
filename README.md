@@ -185,7 +185,7 @@ Your Gemini Web To API is running at `http://localhost:4981` 🎉
 - 📝 **Well Documented**: Interactive API docs at `/docs`
 - 🖼️ **Image Generation**: OpenAI-compatible text-to-image with authenticated `b64_json` output
 - 🧩 **Image Inputs**: Remote URLs, `data:` URLs and multiple reference images in chat requests
-- 🎬 **Video Generation**: Text-to-video (16:9 or 9:16 MP4) via Gemini Web's Videos tool, usable from the OpenAI (`client.videos`) and Google GenAI (`generate_videos`) SDKs
+- 🎬 **Video Generation**: Text-to-video (16:9 or 9:16 MP4) via the OpenAI and Google GenAI SDKs, plus single-image video generation via OpenAI `input_reference` (multipart)
 - 🧾 **Canvas**: Gemini Canvas code files and documents via any chat API — just use a `-canvas` model (e.g. `gemini-auto-canvas`)
 - 🎵 **Music Generation**: Gemini Web's music tool through `client.audio.speech` (OpenAI) and `-music` models (Gemini)
 - 🔢 **Token usage estimates**: Chat endpoints report plausible `usage` counts, streaming included, even though Gemini Web usually sends none — see [Token usage reporting](#token-usage-reporting)

@@ -63,10 +63,10 @@ func WithVideoGeneration(aspect VideoAspectRatio) GenerateOption {
 // Video is a generated video card returned by Gemini Web. URLs are bound to
 // the Gemini session and must be downloaded with its cookies.
 type Video struct {
-	URL          string `json:"url"`
-	ThumbnailURL string `json:"thumbnail_url,omitempty"`
-	FileName     string `json:"file_name,omitempty"`
-	MimeType     string `json:"mime_type,omitempty"`
+	URL          string  `json:"url"`
+	ThumbnailURL string  `json:"thumbnail_url,omitempty"`
+	FileName     string  `json:"file_name,omitempty"`
+	MimeType     string  `json:"mime_type,omitempty"`
 	Width        int     `json:"width,omitempty"`
 	Height       int     `json:"height,omitempty"`
 	Duration     float64 `json:"duration,omitempty"` // seconds
@@ -304,14 +304,25 @@ func classifyVideoReply(text string) *VideoError {
 	return nil
 }
 
+// VideoRequest is consumed by the worker. Reference bytes are never retained in VideoJob.
+type VideoRequest struct {
+	Prompt, Model string
+	Aspect        VideoAspectRatio
+	Reference     *InputFile
+}
+
 // GenerateVideo submits one video request with the native "Videos" tool, then
 // polls the same conversation until the video card appears and downloads it.
 // The prompt is never resubmitted, so one call consumes at most one quota unit.
-func (c *Client) GenerateVideo(ctx context.Context, prompt, model string, aspect VideoAspectRatio, pollInterval time.Duration) (*VideoResult, error) {
+func (c *Client) GenerateVideo(ctx context.Context, req VideoRequest, pollInterval time.Duration) (*VideoResult, error) {
 	if pollInterval <= 0 {
 		pollInterval = defaultVideoPollInterval
 	}
-	response, err := c.GenerateContent(ctx, prompt, WithModel(model), WithVideoGeneration(aspect))
+	opts := []GenerateOption{WithModel(req.Model), WithVideoGeneration(req.Aspect)}
+	if req.Reference != nil {
+		opts = append(opts, WithInputFiles([]InputFile{*req.Reference}))
+	}
+	response, err := c.GenerateContent(ctx, req.Prompt, opts...)
 	if err != nil {
 		var modelErr *ModelSelectionError
 		if errors.As(err, &modelErr) {
@@ -723,7 +734,7 @@ func (j VideoJob) ExpiresAt() time.Time {
 }
 
 // VideoGenerateFunc produces one video; it is GenerateVideo in production.
-type VideoGenerateFunc func(ctx context.Context, prompt, model string, aspect VideoAspectRatio) (*VideoResult, error)
+type VideoGenerateFunc func(ctx context.Context, req VideoRequest) (*VideoResult, error)
 
 type videoJobEntry struct {
 	job  VideoJob
@@ -756,8 +767,8 @@ func newVideoJobStore(generate VideoGenerateFunc, timeout time.Duration) *videoJ
 
 func (c *Client) videoJobStore() *videoJobStore {
 	c.videoJobsOnce.Do(func() {
-		c.videoJobs = newVideoJobStore(func(ctx context.Context, prompt, model string, aspect VideoAspectRatio) (*VideoResult, error) {
-			return c.GenerateVideo(ctx, prompt, model, aspect, 0)
+		c.videoJobs = newVideoJobStore(func(ctx context.Context, req VideoRequest) (*VideoResult, error) {
+			return c.GenerateVideo(ctx, req, 0)
 		}, c.videoJobTimeout)
 	})
 	return c.videoJobs
@@ -805,27 +816,28 @@ func ParseVideoAspect(size, aspectRatio string) (VideoAspectRatio, error) {
 }
 
 // StartVideoJob validates the request and generates the video in the background.
-func (c *Client) StartVideoJob(prompt, model string, aspect VideoAspectRatio) (VideoJob, error) {
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
+func (c *Client) StartVideoJob(req VideoRequest) (VideoJob, error) {
+	req.Prompt = strings.TrimSpace(req.Prompt)
+	if req.Prompt == "" {
 		return VideoJob{}, &VideoValidationError{Message: "prompt is required"}
 	}
-	if len(prompt) > maxVideoPromptBytes {
+	if len(req.Prompt) > maxVideoPromptBytes {
 		return VideoJob{}, &VideoValidationError{Message: fmt.Sprintf("prompt must be at most %d bytes", maxVideoPromptBytes)}
 	}
-	if aspect != VideoAspectPortrait {
-		aspect = VideoAspectLandscape
+	if req.Aspect != VideoAspectPortrait {
+		req.Aspect = VideoAspectLandscape
 	}
 	// SDK defaults name the official video models; Gemini Web always uses its
 	// own video model, so route those names to the account's default model.
-	if lower := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(model), "models/")); strings.HasPrefix(lower, "sora") || strings.HasPrefix(lower, "veo") {
-		model = ""
+	if lower := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(req.Model), "models/")); strings.HasPrefix(lower, "sora") || strings.HasPrefix(lower, "veo") {
+		req.Model = ""
 	}
-	resolved, err := c.ResolveModel(model)
+	resolved, err := c.ResolveModel(req.Model)
 	if err != nil {
 		return VideoJob{}, err
 	}
-	return c.videoJobStore().start(prompt, resolved.ID, aspect)
+	req.Model = resolved.ID
+	return c.videoJobStore().start(req)
 }
 
 // GetVideoJob returns the current state of a job.
@@ -848,7 +860,7 @@ func (c *Client) DeleteVideoJob(id string) error {
 	return c.videoJobStore().delete(id)
 }
 
-func (s *videoJobStore) start(prompt, model string, aspect VideoAspectRatio) (VideoJob, error) {
+func (s *videoJobStore) start(req VideoRequest) (VideoJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(time.Now())
@@ -860,15 +872,15 @@ func (s *videoJobStore) start(prompt, model string, aspect VideoAspectRatio) (Vi
 	}
 	// Lowercase hex only: google-genai extracts file names with [a-z0-9]+.
 	id := strings.ReplaceAll(uuid.NewString(), "-", "")
-	entry := &videoJobEntry{job: VideoJob{ID: id, Status: VideoJobInProgress, Model: model, Prompt: prompt, Aspect: aspect, CreatedAt: time.Now()}}
+	entry := &videoJobEntry{job: VideoJob{ID: id, Status: VideoJobInProgress, Model: req.Model, Prompt: req.Prompt, Aspect: req.Aspect, CreatedAt: time.Now()}}
 	s.jobs[id] = entry
 	s.active++
 	s.wg.Add(1)
-	go s.run(id, prompt, model, aspect)
+	go s.run(id, req)
 	return entry.job, nil
 }
 
-func (s *videoJobStore) run(id, prompt, model string, aspect VideoAspectRatio) {
+func (s *videoJobStore) run(id string, req VideoRequest) {
 	defer s.wg.Done()
 	ctx, cancel := context.WithTimeout(s.root, s.timeout)
 	defer cancel()
@@ -881,7 +893,7 @@ func (s *videoJobStore) run(id, prompt, model string, aspect VideoAspectRatio) {
 				err = fmt.Errorf("video worker panic: %v", r)
 			}
 		}()
-		result, err = s.generate(ctx, prompt, model, aspect)
+		result, err = s.generate(ctx, req)
 	}()
 
 	s.mu.Lock()
