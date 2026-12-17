@@ -139,7 +139,7 @@ func (s *ClaudeService) GenerateMessageStream(ctx context.Context, req dto.Messa
 
 // streamMessage replays a finished message as Claude stream events.
 func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.MessageResponse, onEvent func(dto.StreamEvent) bool) error {
-	// message_start
+	// message_start: content is an empty list (not null); the blocks that follow fill it in
 	if !onEvent(dto.StreamEvent{
 		Type: "message_start",
 		Message: &dto.MessageResponse{
@@ -147,6 +147,7 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 			Type:     "message",
 			Role:     "assistant",
 			Model:    response.Model,
+			Content:  []dto.ConfigContent{},
 			Usage:    response.Usage,
 			Canvases: response.Canvases,
 		},
@@ -204,7 +205,12 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 				}
 			}
 		} else if content.Type == "tool_use" {
-			inputJSON, err := json.Marshal(content.Input)
+			// A tool call without arguments has no input map; clients expect an object
+			input := content.Input
+			if input == nil {
+				input = map[string]interface{}{}
+			}
+			inputJSON, err := json.Marshal(input)
 			if err != nil {
 				s.log.Error("Failed to marshal tool input", zap.Error(err))
 				return fmt.Errorf("failed to marshal tool input: %w", err)
