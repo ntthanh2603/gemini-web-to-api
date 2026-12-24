@@ -390,7 +390,7 @@
         },
         "/openai/v1/videos": {
             "post": {
-                "description": "Starts an asynchronous text-to-video job using Gemini Web's Videos tool (OpenAI Videos API). Accepts JSON or multipart/form-data.",
+                "description": "Starts an asynchronous video job using Gemini Web's Videos tool (OpenAI Videos API). Accepts JSON or multipart/form-data. For image-to-video, send one PNG or JPEG file as input_reference in multipart/form-data.",
                 "consumes": [
                     "application/json",
                     "multipart/form-data"

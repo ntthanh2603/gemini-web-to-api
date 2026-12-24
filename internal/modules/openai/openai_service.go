@@ -339,12 +339,14 @@ const openAIVideoIDPrefix = "video_"
 const expectedVideoSeconds = 90
 
 // CreateVideo starts a background video job (OpenAI Videos API).
-func (s *OpenAIService) CreateVideo(req dto.VideoGenerationRequest) (*dto.Video, error) {
+func (s *OpenAIService) CreateVideo(req dto.VideoGenerationRequest, reference *providers.InputFile) (*dto.Video, error) {
 	aspect, err := providers.ParseVideoAspect(req.Size, req.AspectRatio)
 	if err != nil {
 		return nil, err
 	}
-	job, err := s.client.StartVideoJob(req.Prompt, req.Model, aspect)
+	job, err := s.client.StartVideoJob(providers.VideoRequest{
+		Prompt: req.Prompt, Model: req.Model, Aspect: aspect, Reference: reference,
+	})
 	if err != nil {
 		return nil, err
 	}
