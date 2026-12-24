@@ -2,6 +2,8 @@ package dto
 
 import (
 	"encoding/json"
+	"strings"
+
 	models "gemini-web-to-api/internal/commons/models"
 )
 
@@ -58,6 +60,35 @@ type ConfigContent struct {
 	Input    map[string]interface{} `json:"input,omitempty"` // for tool_use
 }
 
+// MarshalJSON writes the fields a client needs from every block of its type,
+// even when they are empty: a text block has "text", a thinking block has
+// "thinking" and a tool_use block has an "input" object. Anthropic clients read
+// them unconditionally, and omitempty alone would drop them.
+func (c ConfigContent) MarshalJSON() ([]byte, error) {
+	type plain ConfigContent
+	switch c.Type {
+	case "text":
+		return json.Marshal(struct {
+			plain
+			Text string `json:"text"`
+		}{plain(c), c.Text})
+	case "thinking":
+		return json.Marshal(struct {
+			plain
+			Thinking string `json:"thinking"`
+		}{plain(c), c.Thinking})
+	case "tool_use":
+		if c.Input == nil {
+			c.Input = map[string]interface{}{}
+		}
+		return json.Marshal(struct {
+			plain
+			Input map[string]interface{} `json:"input"`
+		}{plain(c), c.Input})
+	}
+	return json.Marshal(plain(c))
+}
+
 // StreamEvent represents a streaming event
 type StreamEvent struct {
 	Type         string           `json:"type"`                    // e.g. message_start, content_block_delta
@@ -68,6 +99,20 @@ type StreamEvent struct {
 	StopReason   string           `json:"stop_reason,omitempty"`   // present in message_stop
 	UsageField   *Usage           `json:"usage,omitempty"`         // present in message_delta
 	Error        *Error           `json:"error,omitempty"`         // present in error event
+}
+
+// MarshalJSON always writes "index" on content_block_* events. The field is
+// omitempty so the other events leave it out, which would also drop the index
+// of the first block (0) and break clients that key their snapshot on it.
+func (e StreamEvent) MarshalJSON() ([]byte, error) {
+	type plain StreamEvent
+	if strings.HasPrefix(e.Type, "content_block_") {
+		return json.Marshal(struct {
+			plain
+			Index int `json:"index"`
+		}{plain(e), e.Index})
+	}
+	return json.Marshal(plain(e))
 }
 
 type Error struct {
