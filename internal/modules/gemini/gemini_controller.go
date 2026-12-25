@@ -213,6 +213,47 @@ func (h *GeminiController) HandleV1BetaStreamGenerateContent(c fiber.Ctx) error 
 	return nil
 }
 
+// HandleTask runs a Gemini Web Task (agent mode) and waits for its answer.
+// @Summary Run a Task (synchronous)
+// @Description Runs a text prompt in Gemini Web's Task (agent) mode and returns the finished answer. A Task can take several minutes.
+// @Tags Gemini
+// @Accept json
+// @Produce json
+// @Param request body dto.TaskRequest true "Task Request"
+// @Success 200 {object} dto.TaskResponse
+// @Failure 400 {object} map[string]interface{}
+// @Router /gemini/v1beta/tasks [post]
+func (h *GeminiController) HandleTask(c fiber.Ctx) error {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	var req dto.TaskRequest
+	if err := c.Bind().Body(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(common.ErrorToResponse(fmt.Errorf("invalid request body: %w", err), "invalid_request_error"))
+	}
+	if req.Prompt == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(common.ErrorToResponse(fmt.Errorf("prompt field is required"), "invalid_request_error"))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+
+	response, err := h.service.RunTask(ctx, req)
+	if err != nil {
+		h.log.Error("RunTask failed", zap.Error(err), zap.String("model", req.Model))
+		var modelErr *providers.ModelSelectionError
+		if errors.As(err, &modelErr) {
+			if modelErr.Unavailable {
+				return c.Status(fiber.StatusServiceUnavailable).JSON(common.ErrorToResponse(err, "service_unavailable"))
+			}
+			return c.Status(fiber.StatusBadRequest).JSON(common.ErrorToResponse(err, "invalid_request_error"))
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(common.ErrorToResponse(err, "api_error"))
+	}
+
+	return c.JSON(response)
+}
+
 // HandleDeepResearch handles a synchronous deep research request.
 // @Summary Deep Research (synchronous)
 // @Description Performs deep research on a topic using Gemini.
@@ -466,6 +507,7 @@ func (g *GeminiController) Register(group fiber.Router) {
 	group.Post("/models/:model\\:streamGenerateContent", g.HandleV1BetaStreamGenerateContent)
 	group.Post("/deepresearch", g.HandleDeepResearch)
 	group.Post("/deepresearch/stream", g.HandleDeepResearchStream)
+	group.Post("/tasks", g.HandleTask)
 	group.Post("/interactions", g.HandleInteractionCreate)
 	group.Get("/interactions/:id", g.HandleInteractionGet)
 }
