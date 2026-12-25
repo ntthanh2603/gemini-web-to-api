@@ -183,6 +183,47 @@
                 }
             }
         },
+        "/gemini/v1beta/tasks": {
+            "post": {
+                "description": "Runs a text prompt in Gemini Web's Task (agent) mode and returns the finished answer. A Task can take several minutes.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Gemini"
+                ],
+                "summary": "Run a Task (synchronous)",
+                "parameters": [
+                    {
+                        "description": "Task Request",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/gemini-web-to-api_internal_modules_gemini_dto.TaskRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/gemini-web-to-api_internal_modules_gemini_dto.TaskResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
         "/gemini/v1beta/models": {
             "get": {
                 "description": "Returns a list of models supported by the Gemini API",
@@ -928,6 +969,44 @@
                     }
                 },
                 "role": {
+                    "type": "string"
+                }
+            }
+        },
+        "gemini-web-to-api_internal_modules_gemini_dto.TaskRequest": {
+            "type": "object",
+            "properties": {
+                "model": {
+                    "description": "Model to use (optional, defaults to \"gemini-deeper-analysis\")",
+                    "type": "string"
+                },
+                "prompt": {
+                    "description": "Prompt is the text of the Task",
+                    "type": "string"
+                }
+            }
+        },
+        "gemini-web-to-api_internal_modules_gemini_dto.TaskResponse": {
+            "type": "object",
+            "properties": {
+                "answered_by": {
+                    "description": "AnsweredBy is the model name Gemini reports for the answer. Empty when\nthe stream was cut before Gemini named the model",
+                    "type": "string"
+                },
+                "conversation_id": {
+                    "description": "ConversationID of the Task in the Gemini account",
+                    "type": "string"
+                },
+                "model": {
+                    "description": "Model that was requested",
+                    "type": "string"
+                },
+                "recovered": {
+                    "description": "Recovered is true when the stream was cut and the answer was read from\nthe saved conversation",
+                    "type": "boolean"
+                },
+                "text": {
+                    "description": "Text is the final answer",
                     "type": "string"
                 }
             }
