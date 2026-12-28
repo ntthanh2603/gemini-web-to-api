@@ -23,7 +23,7 @@ curl -X POST http://localhost:4981/gemini/v1beta/tasks \
 | Request field | Meaning                                                                      |
 | ------------- | ---------------------------------------------------------------------------- |
 | `prompt`      | Text of the Task (required)                                                  |
-| `model`       | A model from `/gemini/v1beta/models`; default `gemini-deeper-analysis`       |
+| `model`       | A model from `/gemini/v1beta/models`; default `gemini-deeper-analysis`, or the account's default model (e.g. `gemini-auto`) when it does not list that one |
 
 The request returns when the Task is finished, so give the client a long timeout
 (the server waits up to 30 minutes). The concurrency cap and pacing apply as for
@@ -40,8 +40,13 @@ before Gemini named the model.
 
 The response stream was cut about 270 seconds after it opened in our tests, while
 Gemini kept working. The server then reads the saved conversation every 15
-seconds, and returns the answer once two reads in a row are the same. Such an
-answer has `"recovered": true`.
+seconds, and returns the answer once its text has not changed for a minute. It
+does the same when the stream stays open but sends nothing for two minutes. Such
+an answer has `"recovered": true`.
+
+The saved conversation does not tell the server that a Task is finished. If
+Gemini pauses for more than a minute between steps, a recovered answer can be
+incomplete: open the conversation in Gemini Web to check it.
 
 ## Limitations
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -222,6 +223,8 @@ func (h *GeminiController) HandleV1BetaStreamGenerateContent(c fiber.Ctx) error 
 // @Param request body dto.TaskRequest true "Task Request"
 // @Success 200 {object} dto.TaskResponse
 // @Failure 400 {object} map[string]interface{}
+// @Failure 500 {object} map[string]interface{}
+// @Failure 503 {object} map[string]interface{}
 // @Router /gemini/v1beta/tasks [post]
 func (h *GeminiController) HandleTask(c fiber.Ctx) error {
 	h.mu.RLock()
@@ -231,7 +234,7 @@ func (h *GeminiController) HandleTask(c fiber.Ctx) error {
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(common.ErrorToResponse(fmt.Errorf("invalid request body: %w", err), "invalid_request_error"))
 	}
-	if req.Prompt == "" {
+	if strings.TrimSpace(req.Prompt) == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(common.ErrorToResponse(fmt.Errorf("prompt field is required"), "invalid_request_error"))
 	}
 

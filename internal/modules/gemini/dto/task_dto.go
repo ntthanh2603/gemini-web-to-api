@@ -4,7 +4,8 @@ package dto
 type TaskRequest struct {
 	// Prompt is the text of the Task
 	Prompt string `json:"prompt"`
-	// Model to use (optional, defaults to "gemini-deeper-analysis")
+	// Model to use (optional, defaults to "gemini-deeper-analysis", or to the
+	// account's default model when it does not list that one)
 	Model string `json:"model,omitempty"`
 }
 

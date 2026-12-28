@@ -14,7 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"gemini-web-to-api/internal/commons/utils"
+
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 )
 
 // Task mode (Gemini web's agent mode) is a GraphQL subscription, separate from
@@ -24,7 +27,13 @@ const (
 	// taskQuerySignature identifies the persisted query. Google may change it
 	// with a web release; GEMINI_TASK_QUERY_SIGNATURE overrides it.
 	taskQuerySignature = "2/WlDwdNFhy/DgMRKj1eT1RjHBBNKQqOyl7NHSLhXlbuU="
-	taskDefaultModel   = "gemini-deeper-analysis"
+	// taskDefaultModel is used when the request names no model. Accounts that do
+	// not list it use the same default model as chat.
+	taskDefaultModel = "gemini-deeper-analysis"
+	// taskStableReads is how many reads in a row must return the same text
+	// before a saved answer counts as finished. An agent can pause between
+	// steps, so with taskPollInterval the text must stay the same for a minute.
+	taskStableReads = 5
 )
 
 // TaskResult is the finished answer of one Task.
@@ -46,22 +55,48 @@ type TaskResult struct {
 // the answer arrived later in the conversation.
 var errTaskStreamCut = errors.New("task stream was cut")
 
-var taskPollInterval = 15 * time.Second
+var (
+	taskPollInterval = 15 * time.Second
+	// taskIdleTimeout ends a stream that stays open without sending data, so
+	// that the answer is read from the conversation instead.
+	taskIdleTimeout = 2 * time.Minute
+)
 
-// waitForTaskAnswer reads the conversation until two reads in a row return the
-// same text, so that an answer that is still being written is not returned.
+// taskIdleReader postpones timer each time data arrives.
+type taskIdleReader struct {
+	io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r taskIdleReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return n, err
+}
+
+// waitForTaskAnswer reads the conversation until taskStableReads reads in a row
+// return the same text, so that an answer that is still being written is not
+// returned.
 func (c *Client) waitForTaskAnswer(ctx context.Context, conversationID string, interval time.Duration) (*TaskResult, error) {
 	result := &TaskResult{ConversationID: conversationID, Recovered: true}
-	previous := ""
+	previous, same := "", 0
 	for {
 		// A failed read is tried again: the Task may not be saved yet.
 		_, text, readErr := c.readConversationCandidates(ctx, conversationID)
-		if readErr == nil && text != "" && text == previous {
-			result.Text = text
-			return result, nil
+		switch {
+		case readErr != nil:
+			c.log.Warn("Task status poll failed", zap.String("conversation_id", conversationID), zap.Error(readErr))
+		case text == "" || text != previous:
+			previous, same = text, 1
+		default:
+			same++
 		}
-		if readErr == nil {
-			previous = text
+		if previous != "" && same >= taskStableReads {
+			result.Text = previous
+			return result, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -73,11 +108,15 @@ func (c *Client) waitForTaskAnswer(ctx context.Context, conversationID string, i
 
 // RunTask starts a new Task with a text prompt and waits for its answer.
 func (c *Client) RunTask(ctx context.Context, model, prompt string) (*TaskResult, error) {
-	if model == "" {
+	useDefault := strings.TrimSpace(model) == ""
+	if useDefault {
 		model = taskDefaultModel
 	}
 	c.mu.RLock()
 	selected, modelErr := resolveGeminiModel(model, c.cachedModels)
+	if modelErr != nil && useDefault {
+		selected, modelErr = resolveGeminiModel("", c.cachedModels)
+	}
 	at, cookie, buildLabel, language, authUser := c.at, c.cookieHeader, c.buildLabel, c.language, c.authUser
 	c.mu.RUnlock()
 	if at == "" {
@@ -94,7 +133,11 @@ func (c *Client) RunTask(ctx context.Context, model, prompt string) (*TaskResult
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, geminiAccountURL(taskEndpoint, authUser), bytes.NewReader(body))
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(taskIdleTimeout, cancel)
+	defer idle.Stop()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, geminiAccountURL(taskEndpoint, authUser), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -117,16 +160,26 @@ func (c *Client) RunTask(ctx context.Context, model, prompt string) (*TaskResult
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 		return nil, fmt.Errorf("task request failed with status %d: %s", resp.StatusCode, snippet)
 	}
-	result, err := readTaskStream(resp.Body)
+	// Keep the cookies Google refreshes on every answer, as chat does.
+	c.adoptResponseCookies(cookie, resp.Cookies())
+	result, err := readTaskStream(taskIdleReader{Reader: resp.Body, timer: idle, timeout: taskIdleTimeout})
 	if errors.Is(err, errTaskStreamCut) && result.ConversationID != "" {
+		cancel()
+		c.log.Info("Task stream was cut; reading the answer from the conversation",
+			zap.String("conversation_id", result.ConversationID), zap.Error(err))
 		answeredBy := result.AnsweredBy
 		result, err = c.waitForTaskAnswer(ctx, result.ConversationID, taskPollInterval)
 		result.AnsweredBy = answeredBy
 	}
-	if result != nil {
-		result.Model = selected.ID
+	if err != nil {
+		return nil, err
 	}
-	return result, err
+	if isErrorReply(result.Text, c.errorReplies) {
+		return nil, fmt.Errorf("%w in conversation %q: %q", errGeminiErrorReply, result.ConversationID, strings.TrimSpace(result.Text))
+	}
+	result.Text = utils.StripCitationArtifacts(result.Text)
+	result.Model = selected.ID
+	return result, nil
 }
 
 func buildTaskBody(prompt, language, modeID, documentID, attemptID string) ([]byte, error) {
@@ -135,7 +188,7 @@ func buildTaskBody(prompt, language, modeID, documentID, attemptID string) ([]by
 		return nil, err
 	}
 	turnID := "client:chat:" + string(turn)
-	signature := os.Getenv("GEMINI_TASK_QUERY_SIGNATURE")
+	signature := strings.TrimSpace(os.Getenv("GEMINI_TASK_QUERY_SIGNATURE"))
 	if signature == "" {
 		signature = taskQuerySignature
 	}

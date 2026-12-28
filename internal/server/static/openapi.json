@@ -220,6 +220,20 @@
                             "type": "object",
                             "additionalProperties": true
                         }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
                     }
                 }
             }
@@ -977,7 +991,7 @@
             "type": "object",
             "properties": {
                 "model": {
-                    "description": "Model to use (optional, defaults to \"gemini-deeper-analysis\")",
+                    "description": "Model to use (optional, defaults to \"gemini-deeper-analysis\", or to the\naccount's default model when it does not list that one)",
                     "type": "string"
                 },
                 "prompt": {
