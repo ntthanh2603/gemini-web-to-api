@@ -511,6 +511,21 @@ func videoOperationError(err *providers.VideoError) *dto.OperationError {
 	return &dto.OperationError{Code: 13, Message: err.Message, Status: "INTERNAL"}
 }
 
+// RunTask runs a Gemini Web Task and waits for its answer
+func (s *GeminiService) RunTask(ctx context.Context, req dto.TaskRequest) (*dto.TaskResponse, error) {
+	result, err := s.client.RunTask(ctx, req.Model, req.Prompt)
+	if err != nil {
+		return nil, err
+	}
+	return &dto.TaskResponse{
+		Text:           result.Text,
+		ConversationID: result.ConversationID,
+		Model:          result.Model,
+		AnsweredBy:     result.AnsweredBy,
+		Recovered:      result.Recovered,
+	}, nil
+}
+
 // DeepResearch performs synchronous deep research
 func (s *GeminiService) DeepResearch(ctx context.Context, req dto.DeepResearchRequest) (*dto.DeepResearchResponse, error) {
 	opts := []providers.DeepResearchOption{}

@@ -188,6 +188,7 @@ Your Gemini Web To API is running at `http://localhost:4981` 🎉
 - 🎬 **Video Generation**: Text-to-video (16:9 or 9:16 MP4) via the OpenAI and Google GenAI SDKs, plus single-image video generation via OpenAI `input_reference` (multipart)
 - 🧾 **Canvas**: Gemini Canvas code files and documents via any chat API — just use a `-canvas` model (e.g. `gemini-auto-canvas`)
 - 🎵 **Music Generation**: Gemini Web's music tool through `client.audio.speech` (OpenAI) and `-music` models (Gemini)
+- 🤖 **Task Mode**: Run a prompt in Gemini Web's Task (agent) mode with `POST /gemini/v1beta/tasks`
 - 🔢 **Token usage estimates**: Chat endpoints report plausible `usage` counts, streaming included, even though Gemini Web usually sends none — see [Token usage reporting](#token-usage-reporting)
 - 🧹 **Clean Output**: Web-UI citation artifacts (`[cite: N]`, `[cite: N, M]`, `[cite_start]` and `?code_reference` / `?code_stdout` code-fence suffixes) are stripped from response text on every endpoint
 - 🛠️ **Tool Calling**: OpenAI `tools`, Claude `tools` and Gemini `functionDeclarations` work through a prompt bridge, so agent apps can run their own tools (shell, files, git) — see [Tool calling](#tool-calling-agent-apps-shell-git-files)
@@ -196,6 +197,7 @@ Your Gemini Web To API is running at `http://localhost:4981` 🎉
 See [Image generation and image inputs](docs/image-generation.md) for tested examples, limitations and security guidance.
 See [Video generation](docs/video-generation.md) for the video APIs and the [OpenAI](examples/openai_video_client.py) / [Gemini](examples/gemini_video_client.py) SDK examples.
 See [Canvas](docs/canvas.md) and the [OpenAI](examples/openai_canvas_client.py) / [Gemini](examples/gemini_canvas_client.py) / [Claude](examples/claude_canvas_client.py) SDK examples for canvas mode.
+See [Task mode](docs/tasks.md) for the request, the response and the limitations.
 See [Music generation](docs/music.md) and the [OpenAI](examples/openai_music_client.py) / [Gemini](examples/gemini_music_client.py) SDK examples.
 
 ### Token usage reporting
@@ -231,6 +233,7 @@ Image, video and music generation report no token counts.
 | `GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS` | ❌ No | `180` | Retry (like the web UI's Redo) when no answer arrives within this many seconds; `0` disables |
 | `GEMINI_STREAM_IDLE_TIMEOUT_SECONDS` | ❌ No | `60` | Retry when the stream goes quiet this long after the answer started; `0` disables |
 | `GEMINI_ERROR_REPLIES`    | ❌ No    | —       | Extra `\|`-separated canned failure replies to retry instead of returning |
+| `GEMINI_TASK_QUERY_SIGNATURE` | ❌ No | —    | Newer query signature for [Task mode](docs/tasks.md), if a Gemini Web release changes it |
 | `GEMINI_MAX_CONCURRENT`   | ❌ No    | `0`     | Inference requests in flight at once (`1` recommended); `0` disables the cap |
 | `GEMINI_CONCURRENCY_WAIT_SECONDS` | ❌ No | `120` | How long a request waits for a free slot before it is rejected |
 | `GEMINI_MIN_GAP_MS`       | ❌ No    | `0`     | Lower bound of the random pause before each upstream call          |
