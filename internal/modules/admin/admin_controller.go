@@ -16,7 +16,8 @@ import (
 // cookieUpdateRequest is the body of POST /admin/cookies. It carries the same
 // complete Cookie header shape GEMINI_COOKIES expects.
 type cookieUpdateRequest struct {
-	Cookies string `json:"cookies"`
+	Cookies  string `json:"cookies"`
+	AuthUser string `json:"auth_user"`
 }
 
 // Controller serves the authenticated cookie maintenance endpoints used by
@@ -71,15 +72,18 @@ func (h *Controller) HandleUpdateCookies(c fiber.Ctx) error {
 		})
 	}
 
-	result, err := h.client.UpdateCookies(c.Context(), req.Cookies)
+	result, err := h.client.UpdateCookies(c.Context(), req.Cookies, req.AuthUser)
 	if err != nil {
 		return h.writeUpdateError(c, err)
 	}
 
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
-		"status":     string(result.Status),
-		"source":     result.Source,
-		"updated_at": formatTime(result.UpdatedAt),
+		"status":        string(result.Status),
+		"source":        result.Source,
+		"updated_at":    formatTime(result.UpdatedAt),
+		"auth_user":     result.AuthUser,
+		"account_id":    result.AccountID,
+		"account_email": result.AccountEmail,
 	})
 }
 
@@ -106,6 +110,9 @@ func (h *Controller) HandleCookieStatus(c fiber.Ctx) error {
 		"cache_age_seconds": ageSeconds,
 		"updated_at":        formatTime(status.UpdatedAt),
 		"source":            status.Source,
+		"auth_user":         status.AuthUser,
+		"account_id":        status.AccountID,
+		"account_email":     status.AccountEmail,
 	})
 }
 

@@ -50,7 +50,7 @@ func TestApplySetCookies(t *testing.T) {
 func TestResponseCookiesSurviveRestart(t *testing.T) {
 	c := newCookieTestClient(t, func(context.Context, string) error { return nil })
 	pushed := "SID=new-sid; SIDCC=pushed-cc; __Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts"
-	if _, err := c.UpdateCookies(context.Background(), pushed); err != nil {
+	if _, err := c.UpdateCookies(context.Background(), pushed, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -90,7 +90,7 @@ func TestResponseCookiesSurviveRestart(t *testing.T) {
 // session's cookies into the pushed one.
 func TestResponseCookiesFromReplacedSessionIgnored(t *testing.T) {
 	c := newCookieTestClient(t, func(context.Context, string) error { return nil })
-	if _, err := c.UpdateCookies(context.Background(), "SIDCC=pushed-cc; __Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts"); err != nil {
+	if _, err := c.UpdateCookies(context.Background(), "SIDCC=pushed-cc; __Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", ""); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.ReadFile(pushedSessionFile)

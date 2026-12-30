@@ -41,7 +41,9 @@ type Client struct {
 	buildLabel             string
 	sessionID              string
 	language               string
-	generationID           string       // client session UUID used in model-selection headers
+	accountID              string // short SHA-256 hex of stable Google account ID (Gaia ID or email)
+	accountEmail           string // best-effort account email from WIZ_global_data; never logged
+	generationID           string // client session UUID used in model-selection headers
 	mu                     sync.RWMutex // protects session fields and cachedModels
 	healthy                bool
 	log                    *zap.Logger
@@ -112,6 +114,8 @@ var (
 	sessionIDRegex           = regexp.MustCompile(`"FdrFJe":"([^"]+)"`)
 	nextURLRegex             = regexp.MustCompile(`(https://[A-Za-z0-9.\-]+/[^\s"'<>\\]+)`)
 	languageRegex            = regexp.MustCompile(`"TuX5cc":"([^"]+)"`)
+	accountGaiaIDRegex       = regexp.MustCompile(`"S06Grb":"([^"]+)"`)
+	accountEmailRegex        = regexp.MustCompile(`"oPEP7c":"([^"]+)"`)
 	imageURLRegex            = regexp.MustCompile(`(?i)(?:https?:)?//[^\s"'<>\\]+|(?:[a-z0-9.-]+\.)?googleusercontent\.com/[^\s"'<>\\]+`)
 )
 
@@ -143,12 +147,17 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 		refreshIntervalMinutes = defaultRefreshIntervalMinutes
 	}
 
+	authUser := strings.TrimSpace(cfg.Gemini.AuthUser)
+	if normalized, err := normalizeAuthUser(authUser); err == nil {
+		authUser = normalized
+	}
+
 	return &Client{
 		httpClient:             client,
 		cookies:                cookies,
 		videoJobTimeout:        time.Duration(cfg.Gemini.VideoTimeoutMinutes) * time.Minute,
 		configuredCookieHeader: strings.TrimSpace(cfg.Gemini.Cookies),
-		authUser:               strings.TrimSpace(cfg.Gemini.AuthUser),
+		authUser:               authUser,
 		autoRefresh:            true,
 		refreshInterval:        time.Duration(refreshIntervalMinutes) * time.Minute,
 		stopRefresh:            make(chan struct{}),
@@ -300,6 +309,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	c.mu.RLock()
 	configuredCookieHeader := c.configuredCookieHeader // replaced by UpdateCookies
 	liveAtStart := c.cookieHeader
+	authUser := c.authUser
 	c.mu.RUnlock()
 	cookieStr := mergeCookieHeaders(extraCookies, configuredCookieHeader,
 		fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
@@ -343,7 +353,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	}
 
 	// 2. The main INIT hit
-	req2, _ := http.NewRequestWithContext(ctx, "GET", geminiAccountURL(EndpointInit, c.authUser)+"?hl=en", nil)
+	req2, _ := http.NewRequestWithContext(ctx, "GET", geminiAccountURL(EndpointInit, authUser)+"?hl=en", nil)
 	for k, v := range commonHeaders {
 		req2.Header.Set(k, v)
 	}
@@ -405,6 +415,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	if langMatches := languageRegex.FindStringSubmatch(body); len(langMatches) >= 2 {
 		language = langMatches[1]
 	}
+	accountID, accountEmail := extractAccountIdentity(body)
 
 	c.mu.Lock()
 	if c.generationID == "" {
@@ -412,7 +423,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	}
 	generationID := c.generationID
 	c.mu.Unlock()
-	models, skipped, err := fetchGeminiModels(ctx, hClient, matches[1], cookieStr, buildLabel, sessionID, language, generationID, c.authUser)
+	models, skipped, err := fetchGeminiModels(ctx, hClient, matches[1], cookieStr, buildLabel, sessionID, language, generationID, authUser)
 	if err != nil {
 		return fmt.Errorf("failed to discover Gemini models: %w", err)
 	}
@@ -436,6 +447,8 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	c.buildLabel = buildLabel
 	c.sessionID = sessionID
 	c.language = language
+	c.accountID = accountID
+	c.accountEmail = accountEmail
 	c.cachedModels = models
 	c.healthy = true
 	c.mu.Unlock()
@@ -721,7 +734,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		if sessionID != "" {
 			queryValues.Set("f.sid", sessionID)
 		}
-		generateURL = geminiAccountURL(EndpointGenerate, c.authUser) + "?" + queryValues.Encode()
+		generateURL = geminiAccountURL(EndpointGenerate, c.getAuthUser()) + "?" + queryValues.Encode()
 		return formBody, generateURL, modelHeaders, nil
 	}
 
@@ -1092,7 +1105,7 @@ func (c *Client) downloadGeneratedImageChain(ctx context.Context, entryURL, cook
 // The URL from the generation response is a preview; appending "=d-I" (plus
 // authuser/alr) starts the same redirect chain the web UI uses for downloads.
 func (c *Client) downloadGeneratedImageFullSize(ctx context.Context, image Image, cookieHeader string) (string, error) {
-	entry, err := buildDownloadEntryURL(image.URL, c.authUser)
+	entry, err := buildDownloadEntryURL(image.URL, c.getAuthUser())
 	if err != nil {
 		return "", err
 	}
@@ -2028,6 +2041,13 @@ var DefaultHeaders = map[string]string{
 	"X-Same-Domain": "1",
 }
 
+func (c *Client) getAuthUser() string {
+	c.mu.RLock()
+	authUser := c.authUser
+	c.mu.RUnlock()
+	return authUser
+}
+
 func geminiAccountURL(endpoint, authUser string) string {
 	if authUser == "" {
 		return endpoint
@@ -2040,4 +2060,42 @@ func geminiSourcePath(authUser string) string {
 		return "/app"
 	}
 	return "/u/" + authUser + "/app"
+}
+
+// extractAccountIdentity performs best-effort extraction of the active Google
+// account's stable Gaia ID (S06Grb) and email (oPEP7c) from the Gemini Web
+// HTML. Missing or malformed keys never fail authentication.
+func extractAccountIdentity(body string) (accountID, accountEmail string) {
+	gaiaID := ""
+	if m := accountGaiaIDRegex.FindStringSubmatch(body); len(m) >= 2 {
+		candidate := strings.TrimSpace(m[1])
+		if isDigits(candidate) {
+			gaiaID = candidate
+		}
+	}
+	if m := accountEmailRegex.FindStringSubmatch(body); len(m) >= 2 {
+		candidate := strings.TrimSpace(m[1])
+		if strings.Contains(candidate, "@") && !strings.ContainsAny(candidate, " \t\r\n") {
+			accountEmail = strings.ToLower(candidate)
+		}
+	}
+	switch {
+	case gaiaID != "":
+		accountID = cookieFingerprint(gaiaID)
+	case accountEmail != "":
+		accountID = cookieFingerprint(accountEmail)
+	}
+	return accountID, accountEmail
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

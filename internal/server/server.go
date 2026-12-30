@@ -34,6 +34,9 @@ func NewGeminiWebToAPI(log *zap.Logger, cfg *configs.Config) *fiber.App {
 		app.Use(limiter.New(limiter.Config{
 			Max:        cfg.RateLimit.MaxRequests,
 			Expiration: time.Duration(cfg.RateLimit.WindowMs) * time.Millisecond,
+			Next: func(c fiber.Ctx) bool {
+				return c.Method() == fiber.MethodGet && c.Path() == "/admin/cookies"
+			},
 		}))
 	}
 

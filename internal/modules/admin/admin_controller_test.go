@@ -341,8 +341,56 @@ func TestAdminStatusReturnsRedactedFingerprint(t *testing.T) {
 	if payload["source"] != providers.CookieSourceEnv {
 		t.Fatalf("source = %v, want %q", payload["source"], providers.CookieSourceEnv)
 	}
+	if _, ok := payload["auth_user"].(string); !ok {
+		t.Fatalf("auth_user = %v, want string field", payload["auth_user"])
+	}
+	if _, ok := payload["account_id"].(string); !ok {
+		t.Fatalf("account_id = %v, want string field", payload["account_id"])
+	}
+	if _, ok := payload["account_email"].(string); !ok {
+		t.Fatalf("account_email = %v, want string field", payload["account_email"])
+	}
 	if strings.Contains(string(body), testPSID) || strings.Contains(string(body), testPSIDTS) {
 		t.Fatalf("status body leaks cookie material: %s", body)
+	}
+}
+
+func TestAdminAuthUserSwapAndValidation(t *testing.T) {
+	h := newHarness(t, testAPIKey, nil)
+	header := "__Secure-1PSID=" + testPSID + "; __Secure-1PSIDTS=" + testPSIDTS
+
+	badBody, _ := json.Marshal(map[string]string{"cookies": header, "auth_user": "invalid"})
+	if status, body := h.do(t, http.MethodPost, adminPath, string(badBody), true); status != http.StatusBadRequest {
+		t.Fatalf("invalid auth_user: status = %d, want 400 (body %s)", status, body)
+	}
+
+	reqBody, _ := json.Marshal(map[string]string{"cookies": header, "auth_user": "1"})
+	status, body := h.do(t, http.MethodPost, adminPath, string(reqBody), true)
+	if status != http.StatusOK {
+		t.Fatalf("POST auth_user=1: status = %d, want 200 (body %s)", status, body)
+	}
+	if got := decodeMap(t, body)["auth_user"]; got != "1" {
+		t.Fatalf("POST auth_user = %v, want \"1\"", got)
+	}
+
+	status, body = h.do(t, http.MethodGet, adminPath, "", true)
+	if status != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200 (body %s)", status, body)
+	}
+	if got := decodeMap(t, body)["auth_user"]; got != "1" {
+		t.Fatalf("GET auth_user = %v, want \"1\"", got)
+	}
+
+	// Same session + same auth_user is a noop.
+	status, body = h.do(t, http.MethodPost, adminPath, string(reqBody), true)
+	if status != http.StatusOK {
+		t.Fatalf("second POST: status = %d, want 200 (body %s)", status, body)
+	}
+	if got := decodeMap(t, body)["status"]; got != string(providers.CookieUpdateNoop) {
+		t.Fatalf("second POST status = %v, want %q", got, providers.CookieUpdateNoop)
+	}
+	if h.checkHits != 1 {
+		t.Fatalf("session checks = %d, want 1", h.checkHits)
 	}
 }
 

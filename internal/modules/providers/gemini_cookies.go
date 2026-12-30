@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,9 +44,12 @@ const (
 
 // CookieUpdateResult reports what UpdateCookies did.
 type CookieUpdateResult struct {
-	Status    CookieUpdateStatus
-	UpdatedAt time.Time
-	Source    string
+	Status       CookieUpdateStatus
+	UpdatedAt    time.Time
+	Source       string
+	AuthUser     string
+	AccountID    string
+	AccountEmail string
 }
 
 // CookieValidationError reports a pushed cookie set that was rejected. The
@@ -85,6 +89,39 @@ type CookieStatus struct {
 	UpdatedAt time.Time
 	// Source is the origin of the in-use set (env, rotation, admin-api).
 	Source string
+	// AuthUser is the normalized Google multi-login slot ("" for /app or /u/0,
+	// "1" for /u/1, etc.).
+	AuthUser string
+	// AccountID is the short SHA-256 hex (12 chars) of the stable Google
+	// account identifier (Gaia ID or email), independent of /u/N order.
+	AccountID string
+	// AccountEmail is the best-effort email of the active account parsed from
+	// the Gemini Web HTML. It is never logged and only returned on the
+	// authenticated admin endpoints.
+	AccountEmail string
+}
+
+// normalizeAuthUser canonicalizes a Google multi-login slot so "" and "0" both
+// represent the default slot (""), matching geminiAccountURL and
+// geminiSourcePath. Non-empty values must contain only ASCII digits.
+func normalizeAuthUser(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "0" {
+		return "", nil
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return "", &CookieValidationError{Reason: "auth_user must be empty or a non-negative integer"}
+		}
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return "", &CookieValidationError{Reason: "auth_user must be empty or a non-negative integer"}
+	}
+	if n == 0 {
+		return "", nil
+	}
+	return strconv.Itoa(n), nil
 }
 
 // UpdateCookies validates a complete browser Cookie header and, only once it
@@ -93,14 +130,15 @@ type CookieStatus struct {
 // observe a half-updated pair. Validation failures leave the current session
 // untouched.
 //
-// Pushing the __Secure-1PSIDTS of a healthy live session returns a no-op:
-// browser extensions push on every cookie change and that must not turn into a
-// burst of Google session checks. An unhealthy session is checked again, so
-// re-pushing it can recover it.
+// Pushing the __Secure-1PSIDTS and auth_user of a healthy live session
+// returns a no-op: browser extensions push on every cookie change and that must
+// not turn into a burst of Google session checks. An unhealthy session or a
+// different auth_user is checked again, so re-pushing can recover or switch
+// account slots.
 //
 // The pushed header replaces GEMINI_COOKIES as the base of later session
 // refreshes and is saved, so it survives a restart (see loadPushedSession).
-func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (CookieUpdateResult, error) {
+func (c *Client) UpdateCookies(ctx context.Context, cookieHeader, authUser string) (CookieUpdateResult, error) {
 	header := strings.TrimSpace(cookieHeader)
 	psid := cleanCookie(cookieHeaderValue(header, "__Secure-1PSID"))
 	psidts := cleanCookie(cookieHeaderValue(header, "__Secure-1PSIDTS"))
@@ -111,6 +149,10 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	}
 	if psidts == "" {
 		return CookieUpdateResult{}, &CookieValidationError{Reason: "cookies must include __Secure-1PSIDTS"}
+	}
+	normalizedAuthUser, err := normalizeAuthUser(authUser)
+	if err != nil {
+		return CookieUpdateResult{}, err
 	}
 
 	// One session change at a time: Init, the refresh loop and other pushes
@@ -123,19 +165,28 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	currentUpdatedAt := c.cookies.UpdatedAt
 	currentSource := c.cookies.Source
 	c.cookies.mu.RUnlock()
+	c.mu.RLock()
+	currentAuthUser := c.authUser
+	currentAccountID := c.accountID
+	currentAccountEmail := c.accountEmail
+	c.mu.RUnlock()
 
-	if psidts == currentPSIDTS && c.IsHealthy() {
-		c.log.Debug("Cookie update skipped; __Secure-1PSIDTS is already in use",
-			zap.String("source", CookieSourceAdminAPI))
+	if psidts == currentPSIDTS && normalizedAuthUser == currentAuthUser && c.IsHealthy() {
+		c.log.Debug("Cookie update skipped; __Secure-1PSIDTS and auth_user are already in use",
+			zap.String("source", CookieSourceAdminAPI),
+			zap.String("auth_user", currentAuthUser))
 		return CookieUpdateResult{
-			Status:    CookieUpdateNoop,
-			UpdatedAt: currentUpdatedAt,
-			Source:    currentSource,
+			Status:       CookieUpdateNoop,
+			UpdatedAt:    currentUpdatedAt,
+			Source:       currentSource,
+			AuthUser:     currentAuthUser,
+			AccountID:    currentAccountID,
+			AccountEmail: currentAccountEmail,
 		}, nil
 	}
 
 	// Validate against Google before touching any live state.
-	probe, err := c.checkSession(ctx, header, psid, psidts)
+	probe, err := c.checkSession(ctx, header, psid, psidts, normalizedAuthUser)
 	if err != nil {
 		return CookieUpdateResult{}, err
 	}
@@ -164,6 +215,7 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	// the next one would bring back the old SID/SAPISID next to the new pair.
 	c.mu.Lock()
 	c.configuredCookieHeader = stripBlockedCookies(header)
+	c.authUser = normalizedAuthUser
 	if probe != nil {
 		// The probe's header already carries the cookies Google set while
 		// checking the session; start later refreshes from it.
@@ -173,12 +225,16 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 		c.buildLabel = probe.buildLabel
 		c.sessionID = probe.sessionID
 		c.language = probe.language
+		c.accountID = probe.accountID
+		c.accountEmail = probe.accountEmail
 		c.cachedModels = probe.cachedModels
 		c.cookieHeader = probe.cookieHeader
 	} else {
 		c.cookieHeader = mergeCookieHeaders(header,
 			fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
 	}
+	accountID := c.accountID
+	accountEmail := c.accountEmail
 	c.healthy = true
 	c.mu.Unlock()
 
@@ -192,39 +248,54 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 
 	c.log.Info("Gemini session cookies updated",
 		zap.String("source", CookieSourceAdminAPI),
+		zap.String("auth_user", normalizedAuthUser),
 		zap.Time("updated_at", updatedAt))
 
 	return CookieUpdateResult{
-		Status:    CookieUpdateApplied,
-		UpdatedAt: updatedAt,
-		Source:    CookieSourceAdminAPI,
+		Status:       CookieUpdateApplied,
+		UpdatedAt:    updatedAt,
+		Source:       CookieSourceAdminAPI,
+		AuthUser:     normalizedAuthUser,
+		AccountID:    accountID,
+		AccountEmail: accountEmail,
 	}, nil
 }
 
 // CookieStatus returns a redacted snapshot of the live session.
 func (c *Client) CookieStatus() CookieStatus {
 	c.cookies.mu.RLock()
-	defer c.cookies.mu.RUnlock()
+	fingerprint := cookieFingerprint(c.cookies.Secure1PSID)
+	updatedAt := c.cookies.UpdatedAt
+	source := c.cookies.Source
+	c.cookies.mu.RUnlock()
+	c.mu.RLock()
+	authUser := c.authUser
+	accountID := c.accountID
+	accountEmail := c.accountEmail
+	c.mu.RUnlock()
 
 	age := time.Duration(0)
-	if !c.cookies.UpdatedAt.IsZero() {
-		if since := time.Since(c.cookies.UpdatedAt); since > 0 {
+	if !updatedAt.IsZero() {
+		if since := time.Since(updatedAt); since > 0 {
 			age = since
 		}
 	}
 
 	return CookieStatus{
-		Fingerprint: cookieFingerprint(c.cookies.Secure1PSID),
-		CacheAge:    age,
-		UpdatedAt:   c.cookies.UpdatedAt,
-		Source:      c.cookies.Source,
+		Fingerprint:  fingerprint,
+		CacheAge:     age,
+		UpdatedAt:    updatedAt,
+		Source:       source,
+		AuthUser:     authUser,
+		AccountID:    accountID,
+		AccountEmail: accountEmail,
 	}
 }
 
 // checkSession runs the same live Google check Init performs. On success it
 // returns a detached client holding the freshly discovered session state, or
 // nil when the check is provided by a test seam.
-func (c *Client) checkSession(ctx context.Context, header, psid, psidts string) (*Client, error) {
+func (c *Client) checkSession(ctx context.Context, header, psid, psidts, authUser string) (*Client, error) {
 	if c.sessionValidator != nil {
 		if err := c.sessionValidator(ctx, header); err != nil {
 			return nil, classifySessionError(err)
@@ -236,7 +307,7 @@ func (c *Client) checkSession(ctx context.Context, header, psid, psidts string) 
 		httpClient:             req.NewClient().SetTimeout(10 * time.Minute).SetCommonHeaders(DefaultHeaders),
 		cookies:                &CookieStore{Secure1PSID: psid, Secure1PSIDTS: psidts, UpdatedAt: time.Now()},
 		configuredCookieHeader: header,
-		authUser:               c.authUser,
+		authUser:               authUser,
 		log:                    c.log,
 	}
 	if err := probe.refreshSessionToken(ctx); err != nil {
@@ -294,12 +365,16 @@ var pushedSessionFile = filepath.Join(".cookies", "pushed-session.json")
 // pushedSession is the on-disk form of the live session. EnvHash is the
 // cookieHeaderHash of GEMINI_COOKIES when the session was saved. Source is
 // the CookieStore.Source at that time; files written before it existed are
-// pushed sessions.
+// pushed sessions. AuthUser is a pointer so legacy files that predate the
+// field (nil) keep GEMINI_AUTH_USER from .env while explicit "" resets to slot 0.
 type pushedSession struct {
 	CookieHeader string    `json:"cookie_header"`
 	EnvHash      string    `json:"env_hash"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	Source       string    `json:"source,omitempty"`
+	AuthUser     *string   `json:"auth_user,omitempty"`
+	AccountID    string    `json:"account_id,omitempty"`
+	AccountEmail string    `json:"account_email,omitempty"`
 }
 
 // cookieHeaderHash fingerprints a GEMINI_COOKIES value without storing it.
@@ -333,6 +408,18 @@ func (c *Client) loadPushedSession() (pushedSession, bool) {
 func (c *Client) usePushedSession(pushed pushedSession) {
 	c.mu.Lock()
 	c.configuredCookieHeader = stripBlockedCookies(pushed.CookieHeader)
+	if pushed.AuthUser != nil {
+		if normalized, err := normalizeAuthUser(*pushed.AuthUser); err == nil {
+			c.authUser = normalized
+		}
+	}
+	if pushed.AccountID != "" {
+		c.accountID = pushed.AccountID
+	}
+	if pushed.AccountEmail != "" {
+		c.accountEmail = pushed.AccountEmail
+	}
+	authUser := c.authUser
 	c.mu.Unlock()
 
 	c.cookies.mu.Lock()
@@ -346,5 +433,7 @@ func (c *Client) usePushedSession(pushed pushedSession) {
 	c.cookies.mu.Unlock()
 
 	c.log.Info("Resuming the saved live session; GEMINI_COOKIES is unchanged since it was saved",
-		zap.String("source", pushed.Source), zap.Time("updated_at", pushed.UpdatedAt))
+		zap.String("source", pushed.Source),
+		zap.String("auth_user", authUser),
+		zap.Time("updated_at", pushed.UpdatedAt))
 }
