@@ -323,17 +323,16 @@ func (c *Client) GenerateMusic(ctx context.Context, prompt, model string, config
 		if result.ConversationID == "" {
 			return nil, &VideoError{Code: VideoErrorNoVideo, Message: "Gemini returned no music", ProviderMessage: safeProviderMessage(response.Text)}
 		}
-		audios, err = c.waitForAudio(ctx, result)
+		audios, err = c.waitForAudio(ctx, &response.session, result)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	result.Audio = audios[0]
-	c.mu.RLock()
-	cookieHeader, authUser := c.cookieHeader, c.authUser
-	c.mu.RUnlock()
-	data, mimeType, err := c.downloadGeneratedAudio(ctx, withAuthUser(result.Audio.URL, authUser), cookieHeader)
+	session := &response.session
+	c.followSession(session)
+	data, mimeType, err := c.downloadGeneratedAudio(ctx, withAuthUser(result.Audio.URL, session.authUser), session.cookieHeader)
 	if err != nil {
 		return nil, &VideoError{Code: VideoErrorDownload, Message: "Generated music could not be downloaded: " + err.Error() +
 			"; it is still available in Gemini Web conversation " + result.ConversationID}
@@ -345,7 +344,7 @@ func (c *Client) GenerateMusic(ctx context.Context, prompt, model string, config
 	return result, nil
 }
 
-func (c *Client) waitForAudio(ctx context.Context, result *MusicResult) ([]Audio, error) {
+func (c *Client) waitForAudio(ctx context.Context, session *geminiSession, result *MusicResult) ([]Audio, error) {
 	ticker := time.NewTicker(musicPollInterval)
 	defer ticker.Stop()
 	for {
@@ -354,7 +353,7 @@ func (c *Client) waitForAudio(ctx context.Context, result *MusicResult) ([]Audio
 			return nil, &VideoError{Code: VideoErrorTimeout, Message: "Music was not ready before the deadline; it may still appear in Gemini Web conversation " + result.ConversationID}
 		case <-ticker.C:
 		}
-		candidates, text, err := c.readConversationCandidates(ctx, result.ConversationID)
+		candidates, text, err := c.readConversationCandidates(ctx, session, result.ConversationID)
 		if err != nil {
 			c.log.Warn("Music status poll failed", zap.String("conversation_id", result.ConversationID), zap.Error(err))
 			continue

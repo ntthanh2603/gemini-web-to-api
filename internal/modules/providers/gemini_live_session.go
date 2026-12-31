@@ -172,6 +172,7 @@ func (c *Client) saveLiveSession() {
 		UpdatedAt:    c.cookies.UpdatedAt,
 		Source:       c.cookies.Source,
 		AuthUser:     &authUser,
+		EnvAuthUser:  c.envAuthUser,
 		AccountID:    accountID,
 		AccountEmail: accountEmail,
 	}

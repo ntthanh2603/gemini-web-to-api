@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"gemini-web-to-api/internal/commons/configs"
+	"gemini-web-to-api/internal/commons/utils"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/cors"
@@ -31,11 +33,15 @@ func NewGeminiWebToAPI(log *zap.Logger, cfg *configs.Config) *fiber.App {
 	app.Use(recover.New())
 
 	if cfg.RateLimit.Enabled {
+		cookieAPIKey := strings.TrimSpace(cfg.Gemini.CookieAPIKey)
 		app.Use(limiter.New(limiter.Config{
 			Max:        cfg.RateLimit.MaxRequests,
 			Expiration: time.Duration(cfg.RateLimit.WindowMs) * time.Millisecond,
+			// Only authenticated status reads are exempt, so guessing the key
+			// stays rate limited.
 			Next: func(c fiber.Ctx) bool {
-				return c.Method() == fiber.MethodGet && c.Path() == "/admin/cookies"
+				return c.Method() == fiber.MethodGet && c.Path() == "/admin/cookies" &&
+					utils.BearerTokenMatches(c.Get("Authorization"), cookieAPIKey)
 			},
 		}))
 	}

@@ -66,6 +66,10 @@ type Response struct {
 	ChosenIndex    int            `json:"chosen_index"`
 	ConversationID string         `json:"conversation_id,omitempty"`
 	ResponseID     string         `json:"response_id,omitempty"`
+
+	// session is the account session that produced the response; follow-up
+	// reads of its conversation must use the same account.
+	session geminiSession
 }
 
 // Message represents a single message in conversation

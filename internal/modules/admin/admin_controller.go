@@ -1,12 +1,12 @@
 package admin
 
 import (
-	"crypto/subtle"
 	"errors"
 	"strings"
 	"time"
 
 	"gemini-web-to-api/internal/commons/configs"
+	"gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/providers"
 
 	"github.com/gofiber/fiber/v3"
@@ -16,8 +16,9 @@ import (
 // cookieUpdateRequest is the body of POST /admin/cookies. It carries the same
 // complete Cookie header shape GEMINI_COOKIES expects.
 type cookieUpdateRequest struct {
-	Cookies  string `json:"cookies"`
-	AuthUser string `json:"auth_user"`
+	Cookies string `json:"cookies"`
+	// AuthUser selects the account slot; omitted keeps the one in use.
+	AuthUser *string `json:"auth_user"`
 }
 
 // Controller serves the authenticated cookie maintenance endpoints used by
@@ -140,10 +141,8 @@ func (h *Controller) writeUpdateError(c fiber.Ctx, err error) error {
 // reports whether the request may proceed; on failure the 401 response has
 // already been written.
 func (h *Controller) authorize(c fiber.Ctx) bool {
-	if token, ok := bearerToken(c.Get("Authorization")); ok {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(h.apiKey)) == 1 {
-			return true
-		}
+	if utils.BearerTokenMatches(c.Get("Authorization"), h.apiKey) {
+		return true
 	}
 
 	// Info, not Warn: anyone who can reach the port can trigger this, and the
@@ -151,18 +150,6 @@ func (h *Controller) authorize(c fiber.Ctx) bool {
 	h.log.Info("Rejected unauthenticated cookie admin request", zap.String("remote_ip", c.IP()))
 	_ = c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	return false
-}
-
-func bearerToken(header string) (string, bool) {
-	scheme, token, ok := strings.Cut(strings.TrimSpace(header), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return "", false
-	}
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return "", false
-	}
-	return token, true
 }
 
 func formatTime(t time.Time) string {

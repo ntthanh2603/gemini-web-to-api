@@ -136,9 +136,12 @@ func normalizeAuthUser(raw string) (string, error) {
 // different auth_user is checked again, so re-pushing can recover or switch
 // account slots.
 //
+// A nil authUser keeps the account slot in use; "" and "0" select the default
+// slot.
+//
 // The pushed header replaces GEMINI_COOKIES as the base of later session
 // refreshes and is saved, so it survives a restart (see loadPushedSession).
-func (c *Client) UpdateCookies(ctx context.Context, cookieHeader, authUser string) (CookieUpdateResult, error) {
+func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string, authUser *string) (CookieUpdateResult, error) {
 	header := strings.TrimSpace(cookieHeader)
 	psid := cleanCookie(cookieHeaderValue(header, "__Secure-1PSID"))
 	psidts := cleanCookie(cookieHeaderValue(header, "__Secure-1PSIDTS"))
@@ -150,9 +153,12 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader, authUser strin
 	if psidts == "" {
 		return CookieUpdateResult{}, &CookieValidationError{Reason: "cookies must include __Secure-1PSIDTS"}
 	}
-	normalizedAuthUser, err := normalizeAuthUser(authUser)
-	if err != nil {
-		return CookieUpdateResult{}, err
+	normalizedAuthUser := ""
+	if authUser != nil {
+		var err error
+		if normalizedAuthUser, err = normalizeAuthUser(*authUser); err != nil {
+			return CookieUpdateResult{}, err
+		}
 	}
 
 	// One session change at a time: Init, the refresh loop and other pushes
@@ -170,6 +176,9 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader, authUser strin
 	currentAccountID := c.accountID
 	currentAccountEmail := c.accountEmail
 	c.mu.RUnlock()
+	if authUser == nil {
+		normalizedAuthUser = currentAuthUser
+	}
 
 	if psidts == currentPSIDTS && normalizedAuthUser == currentAuthUser && c.IsHealthy() {
 		c.log.Debug("Cookie update skipped; __Secure-1PSIDTS and auth_user are already in use",
@@ -308,6 +317,7 @@ func (c *Client) checkSession(ctx context.Context, header, psid, psidts, authUse
 		cookies:                &CookieStore{Secure1PSID: psid, Secure1PSIDTS: psidts, UpdatedAt: time.Now()},
 		configuredCookieHeader: header,
 		authUser:               authUser,
+		verifyAuthUser:         true,
 		log:                    c.log,
 	}
 	if err := probe.refreshSessionToken(ctx); err != nil {
@@ -367,12 +377,15 @@ var pushedSessionFile = filepath.Join(".cookies", "pushed-session.json")
 // the CookieStore.Source at that time; files written before it existed are
 // pushed sessions. AuthUser is a pointer so legacy files that predate the
 // field (nil) keep GEMINI_AUTH_USER from .env while explicit "" resets to slot 0.
+// EnvAuthUser is GEMINI_AUTH_USER when the session was saved; once it is
+// edited, the edited value wins over AuthUser.
 type pushedSession struct {
 	CookieHeader string    `json:"cookie_header"`
 	EnvHash      string    `json:"env_hash"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	Source       string    `json:"source,omitempty"`
 	AuthUser     *string   `json:"auth_user,omitempty"`
+	EnvAuthUser  string    `json:"env_auth_user,omitempty"`
 	AccountID    string    `json:"account_id,omitempty"`
 	AccountEmail string    `json:"account_email,omitempty"`
 }
@@ -408,16 +421,12 @@ func (c *Client) loadPushedSession() (pushedSession, bool) {
 func (c *Client) usePushedSession(pushed pushedSession) {
 	c.mu.Lock()
 	c.configuredCookieHeader = stripBlockedCookies(pushed.CookieHeader)
-	if pushed.AuthUser != nil {
+	if pushed.AuthUser != nil && pushed.EnvAuthUser == c.envAuthUser {
 		if normalized, err := normalizeAuthUser(*pushed.AuthUser); err == nil {
 			c.authUser = normalized
+			c.accountID = pushed.AccountID
+			c.accountEmail = pushed.AccountEmail
 		}
-	}
-	if pushed.AccountID != "" {
-		c.accountID = pushed.AccountID
-	}
-	if pushed.AccountEmail != "" {
-		c.accountEmail = pushed.AccountEmail
 	}
 	authUser := c.authUser
 	c.mu.Unlock()

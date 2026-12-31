@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,8 @@ func newCookieTestClient(t *testing.T, validate func(ctx context.Context, cookie
 	return NewClientWithSessionValidator(cfg, zap.NewNop(), validate)
 }
 
+func slot(authUser string) *string { return &authUser }
+
 func cookieCacheFile(psid string) string {
 	hash := sha256.Sum256([]byte(psid))
 	return filepath.Join(".cookies", hex.EncodeToString(hash[:])+".txt")
@@ -60,7 +63,7 @@ func TestUpdateCookiesReplacesConfiguredHeaderForLaterRefreshes(t *testing.T) {
 	c.mu.Unlock()
 
 	pushed := "SID=new-sid; SAPISID=new-sapisid; __Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts"
-	if _, err := c.UpdateCookies(context.Background(), pushed, ""); err != nil {
+	if _, err := c.UpdateCookies(context.Background(), pushed, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -82,7 +85,7 @@ func TestUpdateCookiesRechecksSamePSIDTSWhenUnhealthy(t *testing.T) {
 	}) // not initialized, so not healthy
 
 	result, err := c.UpdateCookies(context.Background(),
-		"SID=fresh; __Secure-1PSID="+testCookiePSID+"; __Secure-1PSIDTS="+testCookieTS, "")
+		"SID=fresh; __Secure-1PSID="+testCookiePSID+"; __Secure-1PSIDTS="+testCookieTS, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +104,7 @@ func TestUpdateCookiesWaitsForOtherSessionChanges(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = c.UpdateCookies(context.Background(), "__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", "")
+		_, _ = c.UpdateCookies(context.Background(), "__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", nil)
 	}()
 
 	select {
@@ -144,7 +147,7 @@ func restartedClient(envCookies string) *Client {
 func TestPushedSessionSurvivesRestart(t *testing.T) {
 	c := newCookieTestClient(t, func(context.Context, string) error { return nil })
 	pushed := "SID=new-sid; __Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts"
-	if _, err := c.UpdateCookies(context.Background(), pushed, ""); err != nil {
+	if _, err := c.UpdateCookies(context.Background(), pushed, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -166,7 +169,7 @@ func TestPushedSessionSurvivesRestart(t *testing.T) {
 
 func TestPushedSessionIgnoredAfterGeminiCookiesChange(t *testing.T) {
 	c := newCookieTestClient(t, func(context.Context, string) error { return nil })
-	if _, err := c.UpdateCookies(context.Background(), "__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", ""); err != nil {
+	if _, err := c.UpdateCookies(context.Background(), "__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -194,7 +197,7 @@ func TestUpdateCookiesRejectsMissingRequiredCookies(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := c.UpdateCookies(context.Background(), tc.header, "")
+			_, err := c.UpdateCookies(context.Background(), tc.header, nil)
 			var invalid *CookieValidationError
 			if !errors.As(err, &invalid) {
 				t.Fatalf("error = %v, want *CookieValidationError", err)
@@ -219,7 +222,7 @@ func TestUpdateCookiesNoopWhenPSIDTSUnchanged(t *testing.T) {
 	markHealthy(c)
 
 	result, err := c.UpdateCookies(context.Background(),
-		"__Secure-1PSID="+testCookiePSID+"; __Secure-1PSIDTS="+testCookieTS+"; NID=rotated", "0")
+		"__Secure-1PSID="+testCookiePSID+"; __Secure-1PSIDTS="+testCookieTS+"; NID=rotated", slot("0"))
 	if err != nil {
 		t.Fatalf("UpdateCookies returned error: %v", err)
 	}
@@ -245,7 +248,7 @@ func TestUpdateCookiesSwapsPairOnlyAfterValidation(t *testing.T) {
 	const newTS = "new-ts-value"
 	header := "NID=extra; __Secure-1PSID=" + newPSID + "; __Secure-1PSIDTS=" + newTS
 
-	result, err := c.UpdateCookies(context.Background(), header, "")
+	result, err := c.UpdateCookies(context.Background(), header, nil)
 	if err != nil {
 		t.Fatalf("UpdateCookies returned error: %v", err)
 	}
@@ -286,7 +289,7 @@ func TestUpdateCookiesRejectionLeavesSessionUntouched(t *testing.T) {
 	})
 
 	_, err := c.UpdateCookies(context.Background(),
-		"__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", "")
+		"__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", nil)
 	var invalid *CookieValidationError
 	if !errors.As(err, &invalid) {
 		t.Fatalf("error = %v, want *CookieValidationError", err)
@@ -310,7 +313,7 @@ func TestUpdateCookiesNetworkFailureIsRetryable(t *testing.T) {
 	})
 
 	_, err := c.UpdateCookies(context.Background(),
-		"__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", "")
+		"__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", nil)
 	var check *CookieSessionCheckError
 	if !errors.As(err, &check) {
 		t.Fatalf("error = %v, want *CookieSessionCheckError", err)
@@ -355,7 +358,7 @@ func TestUpdateCookiesAuthUserSwitchNoopAndRestart(t *testing.T) {
 	header := "__Secure-1PSID=" + testCookiePSID + "; __Secure-1PSIDTS=" + testCookieTS
 
 	// Equivalent default slot ("0" == "") with same healthy PSIDTS is a noop.
-	res, err := c.UpdateCookies(context.Background(), header, "0")
+	res, err := c.UpdateCookies(context.Background(), header, slot("0"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +367,7 @@ func TestUpdateCookiesAuthUserSwitchNoopAndRestart(t *testing.T) {
 	}
 
 	// Same PSIDTS but different auth_user must re-verify and switch slot.
-	res, err = c.UpdateCookies(context.Background(), header, "1")
+	res, err = c.UpdateCookies(context.Background(), header, slot("1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,8 +387,10 @@ func TestUpdateCookiesAuthUserSwitchNoopAndRestart(t *testing.T) {
 		t.Fatalf("restarted AuthUser = %q, want \"1\"", got)
 	}
 
-	// Switching back to slot 0 persists explicit "" and overrides .env GEMINI_AUTH_USER=1.
-	res, err = c.UpdateCookies(context.Background(), header, "0")
+	// Switching back to slot 0 persists explicit "" and overrides an unchanged
+	// GEMINI_AUTH_USER=1.
+	c.envAuthUser = "1"
+	res, err = c.UpdateCookies(context.Background(), header, slot("0"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,12 +426,12 @@ func TestUpdateCookiesRejectsInvalidAuthUserAndKeepsCurrentOnFailure(t *testing.
 		return nil
 	})
 	header := "__Secure-1PSID=" + testCookiePSID + "; __Secure-1PSIDTS=" + testCookieTS
-	if _, err := c.UpdateCookies(context.Background(), header, "1"); err != nil {
+	if _, err := c.UpdateCookies(context.Background(), header, slot("1")); err != nil {
 		t.Fatal(err)
 	}
 
 	for _, bad := range []string{"-1", "abc", "1a", "+1"} {
-		_, err := c.UpdateCookies(context.Background(), header, bad)
+		_, err := c.UpdateCookies(context.Background(), header, slot(bad))
 		var invalid *CookieValidationError
 		if !errors.As(err, &invalid) {
 			t.Fatalf("auth_user %q: err = %v, want *CookieValidationError", bad, err)
@@ -434,7 +439,7 @@ func TestUpdateCookiesRejectsInvalidAuthUserAndKeepsCurrentOnFailure(t *testing.
 	}
 
 	fail = true
-	if _, err := c.UpdateCookies(context.Background(), header, "2"); err == nil {
+	if _, err := c.UpdateCookies(context.Background(), header, slot("2")); err == nil {
 		t.Fatal("expected rejection when switching to auth_user 2")
 	}
 	if got := c.CookieStatus().AuthUser; got != "1" {
@@ -477,7 +482,7 @@ func TestAccountIdentitySurvivesRestartAndNoop(t *testing.T) {
 	c.saveLiveSession()
 
 	// Noop preserves account_id and account_email.
-	res, err := c.UpdateCookies(context.Background(), testEnvCookies, "")
+	res, err := c.UpdateCookies(context.Background(), testEnvCookies, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,5 +498,58 @@ func TestAccountIdentitySurvivesRestartAndNoop(t *testing.T) {
 	status := restarted.CookieStatus()
 	if status.AccountID != "aabbccddeeff" || status.AccountEmail != "tester@example.com" {
 		t.Fatalf("restarted identity = (%q, %q), want preserved", status.AccountID, status.AccountEmail)
+	}
+}
+
+func TestUpdateCookiesWithoutAuthUserKeepsSlot(t *testing.T) {
+	c := newCookieTestClient(t, func(context.Context, string) error { return nil })
+	c.authUser = "2"
+
+	res, err := c.UpdateCookies(context.Background(), "__Secure-1PSID=new-psid; __Secure-1PSIDTS=new-ts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != CookieUpdateApplied || res.AuthUser != "2" || c.CookieStatus().AuthUser != "2" {
+		t.Fatalf("result = %+v, want slot 2 kept", res)
+	}
+}
+
+func TestEditedEnvAuthUserWinsOverSavedSlot(t *testing.T) {
+	c := newCookieTestClient(t, nil)
+	c.mu.Lock()
+	c.cookieHeader = testEnvCookies
+	c.accountID = "old-account"
+	c.mu.Unlock()
+	c.saveLiveSession()
+
+	restarted := restartedClient(c.configuredCookieHeader)
+	restarted.authUser, restarted.envAuthUser = "2", "2"
+	if err := restarted.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.CookieStatus(); got.AuthUser != "2" || got.AccountID != "" {
+		t.Fatalf("status = %+v, want the edited slot 2 without the old identity", got)
+	}
+}
+
+func TestServedAuthUser(t *testing.T) {
+	for _, tc := range []struct {
+		page, authUser string
+		want           bool
+	}{
+		{"https://gemini.google.com/u/2/app?hl=en", "2", true},
+		{"https://gemini.google.com/u/2", "2", true},
+		{"https://gemini.google.com/app", "", true},
+		{"https://gemini.google.com/app", "9", false},
+		{"https://gemini.google.com/u/1/app", "9", false},
+		{"https://gemini.google.com/u/12/app", "1", false},
+	} {
+		page, err := url.Parse(tc.page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := servedAuthUser(page, tc.authUser); got != tc.want {
+			t.Errorf("servedAuthUser(%s, %q) = %v, want %v", tc.page, tc.authUser, got, tc.want)
+		}
 	}
 }

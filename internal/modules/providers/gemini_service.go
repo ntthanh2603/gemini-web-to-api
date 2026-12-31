@@ -80,6 +80,11 @@ type Client struct {
 	// envCookieHash fingerprints GEMINI_COOKIES, so a saved session is only
 	// reused after a restart while GEMINI_COOKIES is unchanged.
 	envCookieHash string
+	// envAuthUser is the normalized GEMINI_AUTH_USER this process started with.
+	envAuthUser string
+	// verifyAuthUser makes refreshSessionToken reject a page that Google served
+	// for another account slot than authUser; set when checking a pushed session.
+	verifyAuthUser bool
 	// sessionFileMu serializes writes of pushedSessionFile; lastSavedSession
 	// is the content last written, so unchanged sessions are not rewritten.
 	sessionFileMu    sync.Mutex
@@ -158,6 +163,7 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 		videoJobTimeout:        time.Duration(cfg.Gemini.VideoTimeoutMinutes) * time.Minute,
 		configuredCookieHeader: strings.TrimSpace(cfg.Gemini.Cookies),
 		authUser:               authUser,
+		envAuthUser:            authUser,
 		autoRefresh:            true,
 		refreshInterval:        time.Duration(refreshIntervalMinutes) * time.Minute,
 		stopRefresh:            make(chan struct{}),
@@ -397,6 +403,10 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 			c.log.Info(errMsg)
 			return fmt.Errorf("%s", errMsg)
 		}
+	}
+
+	if c.verifyAuthUser && resp.Request != nil && !servedAuthUser(resp.Request.URL, authUser) {
+		return &CookieValidationError{Reason: "auth_user is not a signed-in account slot of these cookies"}
 	}
 
 	pushID := "feeds/mcudyrk2a4khkz"
@@ -664,6 +674,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	sessionID := c.sessionID
 	language := c.language
 	generationID := c.generationID
+	session := c.sessionLocked()
 	c.mu.Unlock()
 	if language == "" {
 		language = "en"
@@ -734,7 +745,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		if sessionID != "" {
 			queryValues.Set("f.sid", sessionID)
 		}
-		generateURL = geminiAccountURL(EndpointGenerate, c.getAuthUser()) + "?" + queryValues.Encode()
+		generateURL = geminiAccountURL(EndpointGenerate, session.authUser) + "?" + queryValues.Encode()
 		return formBody, generateURL, modelHeaders, nil
 	}
 
@@ -868,6 +879,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			)
 			continue
 		}
+		result.session = session
 		result.Model = selectedModel.ID
 		result.ModelID = selectedModel.ModelID
 		result.RequestedModel = strings.TrimSpace(config.Model)
@@ -907,7 +919,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				}
 				// Preferred path: signed download chain with domain-scoped cookies;
 				// falls back to the legacy direct-URL download.
-				encoded, downloadErr := c.downloadGeneratedImageFullSize(ctx, result.Images[i], cookieHdr)
+				encoded, downloadErr := c.downloadGeneratedImageFullSize(ctx, result.Images[i], cookieHdr, session.authUser)
 				if downloadErr != nil {
 					c.log.Warn("Full-size generated image download failed, falling back to direct URL", zap.Error(downloadErr))
 					encoded, downloadErr = c.downloadGeneratedImage(ctx, result.Images[i].URL, cookieHdr)
@@ -1104,8 +1116,8 @@ func (c *Client) downloadGeneratedImageChain(ctx context.Context, entryURL, cook
 // chat-response URL and follows the signed chain to fetch the image bytes.
 // The URL from the generation response is a preview; appending "=d-I" (plus
 // authuser/alr) starts the same redirect chain the web UI uses for downloads.
-func (c *Client) downloadGeneratedImageFullSize(ctx context.Context, image Image, cookieHeader string) (string, error) {
-	entry, err := buildDownloadEntryURL(image.URL, c.getAuthUser())
+func (c *Client) downloadGeneratedImageFullSize(ctx context.Context, image Image, cookieHeader, authUser string) (string, error) {
+	entry, err := buildDownloadEntryURL(image.URL, authUser)
 	if err != nil {
 		return "", err
 	}
@@ -2041,11 +2053,42 @@ var DefaultHeaders = map[string]string{
 	"X-Same-Domain": "1",
 }
 
-func (c *Client) getAuthUser() string {
+// geminiSession is the request-facing session state of one account slot. Its
+// fields belong together: a token or conversation of one slot is not valid on
+// another.
+type geminiSession struct {
+	token, cookieHeader, buildLabel, sessionID, language, authUser, generationID string
+}
+
+// sessionLocked snapshots the live session; the caller holds c.mu.
+func (c *Client) sessionLocked() geminiSession {
+	return geminiSession{
+		token: c.at, cookieHeader: c.cookieHeader, buildLabel: c.buildLabel, sessionID: c.sessionID,
+		language: c.language, authUser: c.authUser, generationID: c.generationID,
+	}
+}
+
+// followSession updates s to the live session while that is still the same
+// account, so a long job keeps up with refreshes. After a switch, s stays on its
+// own account and only takes newer cookies of the same browser session.
+func (c *Client) followSession(s *geminiSession) {
 	c.mu.RLock()
-	authUser := c.authUser
+	live := c.sessionLocked()
 	c.mu.RUnlock()
-	return authUser
+	if cookieHeaderValue(live.cookieHeader, "__Secure-1PSID") != cookieHeaderValue(s.cookieHeader, "__Secure-1PSID") {
+		return
+	}
+	if live.authUser == s.authUser {
+		*s = live
+		return
+	}
+	s.cookieHeader = live.cookieHeader
+}
+
+// servedAuthUser reports whether page, the final URL after redirects, still
+// belongs to the requested account slot.
+func servedAuthUser(page *url.URL, authUser string) bool {
+	return authUser == "" || strings.HasPrefix(page.Path+"/", "/u/"+authUser+"/")
 }
 
 func geminiAccountURL(endpoint, authUser string) string {

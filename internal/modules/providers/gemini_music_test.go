@@ -153,3 +153,63 @@ func TestGenerateMusicPollsAndDownloads(t *testing.T) {
 		t.Fatalf("generates=%d polls=%d result=%#v", generates, polls, result)
 	}
 }
+
+func TestGenerateMusicStaysOnItsAccountAfterSlotSwitch(t *testing.T) {
+	original, interval := http.DefaultTransport, musicPollInterval
+	t.Cleanup(func() { http.DefaultTransport, musicPollInterval = original, interval })
+	musicPollInterval = time.Millisecond
+	generates, polls := 0, 0
+	var client *Client
+	http.DefaultTransport = generationTestTransport(func(r *http.Request) (*http.Response, error) {
+		respond := func(contentType, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentType}},
+				Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		}
+		switch {
+		case strings.Contains(r.URL.Path, "StreamGenerate"):
+			generates++
+			client.mu.Lock()
+			client.authUser, client.at = "1", "other-token"
+			client.mu.Unlock()
+			_ = r.ParseForm()
+			var outer []interface{}
+			_ = json.Unmarshal([]byte(r.PostForm.Get("f.req")), &outer)
+			var inner []interface{}
+			_ = json.Unmarshal([]byte(outer[1].(string)), &inner)
+			if inner[49] != float64(geminiMusicToolMode) {
+				t.Fatalf("not a music request: [49]=%v", inner[49])
+			}
+			payload, _ := json.Marshal([]interface{}{nil, []interface{}{"c_test", "r_test"}, nil, nil,
+				[]interface{}{audioTestCandidate("Creating your track...", false)}})
+			body, _ := json.Marshal([]interface{}{[]interface{}{"wrb.fr", nil, string(payload)}})
+			return respond("application/json", string(body))
+		case strings.Contains(r.URL.Path, "batchexecute"):
+			polls++
+			_ = r.ParseForm()
+			if !strings.HasPrefix(r.URL.Path, "/u/2/") || r.PostForm.Get("at") != "test-token" {
+				t.Fatalf("poll left the job's account: %s", r.URL.Path)
+			}
+			turn := []interface{}{[]interface{}{"c_test", "r_test"}, nil, []interface{}{[]interface{}{"A song"}},
+				[]interface{}{[]interface{}{audioTestCandidate("Here is your track", true)}}}
+			payload, _ := json.Marshal([]interface{}{[]interface{}{turn}})
+			record, _ := json.Marshal([]interface{}{[]interface{}{"wrb.fr", "hNvQHb", string(payload)}})
+			return respond("application/json", ")]}'\n"+string(record))
+		case r.URL.Host == "contribution.usercontent.google.com":
+			if r.URL.Query().Get("authuser") != "2" {
+				t.Fatal("download must select the account slot")
+			}
+			return respond("audio/mpeg", "ID3-audio-bytes")
+		}
+		t.Fatalf("unexpected request %s", r.URL)
+		return nil, nil
+	})
+
+	client = &Client{at: "test-token", cookieHeader: "c", cachedModels: generationTestModels(), language: "en", authUser: "2", log: zap.NewNop(), maxRetries: 3}
+	result, err := client.GenerateMusic(context.Background(), "A song", "gemini-pro-music", MusicConfig{Vocals: "instrumental"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generates != 1 || polls < 1 || string(result.Data) != "ID3-audio-bytes" || result.Audio.MimeType != "audio/mpeg" || result.ConversationID != "c_test" {
+		t.Fatalf("generates=%d polls=%d result=%#v", generates, polls, result)
+	}
+}

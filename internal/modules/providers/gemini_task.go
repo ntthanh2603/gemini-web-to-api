@@ -80,12 +80,12 @@ func (r taskIdleReader) Read(p []byte) (int, error) {
 // waitForTaskAnswer reads the conversation until taskStableReads reads in a row
 // return the same text, so that an answer that is still being written is not
 // returned.
-func (c *Client) waitForTaskAnswer(ctx context.Context, conversationID string, interval time.Duration) (*TaskResult, error) {
+func (c *Client) waitForTaskAnswer(ctx context.Context, session *geminiSession, conversationID string, interval time.Duration) (*TaskResult, error) {
 	result := &TaskResult{ConversationID: conversationID, Recovered: true}
 	previous, same := "", 0
 	for {
 		// A failed read is tried again: the Task may not be saved yet.
-		_, text, readErr := c.readConversationCandidates(ctx, conversationID)
+		_, text, readErr := c.readConversationCandidates(ctx, session, conversationID)
 		switch {
 		case readErr != nil:
 			c.log.Warn("Task status poll failed", zap.String("conversation_id", conversationID), zap.Error(readErr))
@@ -118,6 +118,7 @@ func (c *Client) RunTask(ctx context.Context, model, prompt string) (*TaskResult
 		selected, modelErr = resolveGeminiModel("", c.cachedModels)
 	}
 	at, cookie, buildLabel, language, authUser := c.at, c.cookieHeader, c.buildLabel, c.language, c.authUser
+	session := c.sessionLocked()
 	c.mu.RUnlock()
 	if at == "" {
 		return nil, errors.New("client not initialized")
@@ -168,7 +169,7 @@ func (c *Client) RunTask(ctx context.Context, model, prompt string) (*TaskResult
 		c.log.Info("Task stream was cut; reading the answer from the conversation",
 			zap.String("conversation_id", result.ConversationID), zap.Error(err))
 		answeredBy := result.AnsweredBy
-		result, err = c.waitForTaskAnswer(ctx, result.ConversationID, taskPollInterval)
+		result, err = c.waitForTaskAnswer(ctx, &session, result.ConversationID, taskPollInterval)
 		result.AnsweredBy = answeredBy
 	}
 	if err != nil {
