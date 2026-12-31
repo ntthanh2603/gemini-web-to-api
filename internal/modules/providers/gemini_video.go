@@ -344,17 +344,16 @@ func (c *Client) GenerateVideo(ctx context.Context, req VideoRequest, pollInterv
 		if result.ConversationID == "" {
 			return nil, &VideoError{Code: VideoErrorNoVideo, Message: "Gemini returned neither a video nor a conversation to poll", ProviderMessage: safeProviderMessage(response.Text)}
 		}
-		videos, err = c.waitForVideo(ctx, result, pollInterval)
+		videos, err = c.waitForVideo(ctx, &response.session, result, pollInterval)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	result.Video = videos[0]
-	c.mu.RLock()
-	cookieHeader, authUser := c.cookieHeader, c.authUser
-	c.mu.RUnlock()
-	data, err := c.downloadGeneratedVideo(ctx, withAuthUser(result.Video.URL, authUser), cookieHeader)
+	session := &response.session
+	c.followSession(session)
+	data, err := c.downloadGeneratedVideo(ctx, withAuthUser(result.Video.URL, session.authUser), session.cookieHeader)
 	if err != nil {
 		return nil, &VideoError{Code: VideoErrorDownload, Message: "Generated video could not be downloaded: " + err.Error() +
 			"; it is still available in Gemini Web conversation " + result.ConversationID}
@@ -367,7 +366,7 @@ func (c *Client) GenerateVideo(ctx context.Context, req VideoRequest, pollInterv
 	return result, nil
 }
 
-func (c *Client) waitForVideo(ctx context.Context, result *VideoResult, interval time.Duration) ([]Video, error) {
+func (c *Client) waitForVideo(ctx context.Context, session *geminiSession, result *VideoResult, interval time.Duration) ([]Video, error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -376,7 +375,7 @@ func (c *Client) waitForVideo(ctx context.Context, result *VideoResult, interval
 			return nil, &VideoError{Code: VideoErrorTimeout, Message: "Video was not ready before the deadline; it may still appear in Gemini Web conversation " + result.ConversationID}
 		case <-ticker.C:
 		}
-		videos, text, err := c.readConversationVideos(ctx, result.ConversationID)
+		videos, text, err := c.readConversationVideos(ctx, session, result.ConversationID)
 		if err != nil {
 			c.log.Warn("Video status poll failed", zap.String("conversation_id", result.ConversationID), zap.Error(err))
 			continue
@@ -396,8 +395,8 @@ func (c *Client) waitForVideo(ctx context.Context, result *VideoResult, interval
 
 // readConversationVideos reads the latest turns of a conversation (hNvQHb) and
 // returns the generated videos and the newest reply text.
-func (c *Client) readConversationVideos(ctx context.Context, conversationID string) ([]Video, string, error) {
-	candidates, text, err := c.readConversationCandidates(ctx, conversationID)
+func (c *Client) readConversationVideos(ctx context.Context, session *geminiSession, conversationID string) ([]Video, string, error) {
+	candidates, text, err := c.readConversationCandidates(ctx, session, conversationID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -408,11 +407,11 @@ func (c *Client) readConversationVideos(ctx context.Context, conversationID stri
 	return videos, text, nil
 }
 
-// readConversationCandidates reads the newest reply's candidates (hNvQHb).
-func (c *Client) readConversationCandidates(ctx context.Context, conversationID string) ([][]interface{}, string, error) {
-	c.mu.RLock()
-	token, cookieHeader, buildLabel, sessionID, language, authUser, generationID := c.at, c.cookieHeader, c.buildLabel, c.sessionID, c.language, c.authUser, c.generationID
-	c.mu.RUnlock()
+// readConversationCandidates reads the newest reply's candidates (hNvQHb) with
+// the session that owns the conversation.
+func (c *Client) readConversationCandidates(ctx context.Context, session *geminiSession, conversationID string) ([][]interface{}, string, error) {
+	c.followSession(session)
+	token, cookieHeader, buildLabel, sessionID, language, authUser, generationID := session.token, session.cookieHeader, session.buildLabel, session.sessionID, session.language, session.authUser, session.generationID
 	if token == "" {
 		return nil, "", errors.New("client not initialized")
 	}

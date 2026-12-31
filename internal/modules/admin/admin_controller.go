@@ -1,12 +1,12 @@
 package admin
 
 import (
-	"crypto/subtle"
 	"errors"
 	"strings"
 	"time"
 
 	"gemini-web-to-api/internal/commons/configs"
+	"gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/providers"
 
 	"github.com/gofiber/fiber/v3"
@@ -17,6 +17,8 @@ import (
 // complete Cookie header shape GEMINI_COOKIES expects.
 type cookieUpdateRequest struct {
 	Cookies string `json:"cookies"`
+	// AuthUser selects the account slot; omitted keeps the one in use.
+	AuthUser *string `json:"auth_user"`
 }
 
 // Controller serves the authenticated cookie maintenance endpoints used by
@@ -71,15 +73,18 @@ func (h *Controller) HandleUpdateCookies(c fiber.Ctx) error {
 		})
 	}
 
-	result, err := h.client.UpdateCookies(c.Context(), req.Cookies)
+	result, err := h.client.UpdateCookies(c.Context(), req.Cookies, req.AuthUser)
 	if err != nil {
 		return h.writeUpdateError(c, err)
 	}
 
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
-		"status":     string(result.Status),
-		"source":     result.Source,
-		"updated_at": formatTime(result.UpdatedAt),
+		"status":        string(result.Status),
+		"source":        result.Source,
+		"updated_at":    formatTime(result.UpdatedAt),
+		"auth_user":     result.AuthUser,
+		"account_id":    result.AccountID,
+		"account_email": result.AccountEmail,
 	})
 }
 
@@ -106,6 +111,9 @@ func (h *Controller) HandleCookieStatus(c fiber.Ctx) error {
 		"cache_age_seconds": ageSeconds,
 		"updated_at":        formatTime(status.UpdatedAt),
 		"source":            status.Source,
+		"auth_user":         status.AuthUser,
+		"account_id":        status.AccountID,
+		"account_email":     status.AccountEmail,
 	})
 }
 
@@ -133,10 +141,8 @@ func (h *Controller) writeUpdateError(c fiber.Ctx, err error) error {
 // reports whether the request may proceed; on failure the 401 response has
 // already been written.
 func (h *Controller) authorize(c fiber.Ctx) bool {
-	if token, ok := bearerToken(c.Get("Authorization")); ok {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(h.apiKey)) == 1 {
-			return true
-		}
+	if utils.BearerTokenMatches(c.Get("Authorization"), h.apiKey) {
+		return true
 	}
 
 	// Info, not Warn: anyone who can reach the port can trigger this, and the
@@ -144,18 +150,6 @@ func (h *Controller) authorize(c fiber.Ctx) bool {
 	h.log.Info("Rejected unauthenticated cookie admin request", zap.String("remote_ip", c.IP()))
 	_ = c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	return false
-}
-
-func bearerToken(header string) (string, bool) {
-	scheme, token, ok := strings.Cut(strings.TrimSpace(header), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return "", false
-	}
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return "", false
-	}
-	return token, true
 }
 
 func formatTime(t time.Time) string {

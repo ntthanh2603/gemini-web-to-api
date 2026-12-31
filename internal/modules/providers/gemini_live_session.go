@@ -156,6 +156,9 @@ func (c *Client) syncCookiePair(header string) {
 func (c *Client) saveLiveSession() {
 	c.mu.RLock()
 	header := c.cookieHeader
+	authUser := c.authUser
+	accountID := c.accountID
+	accountEmail := c.accountEmail
 	c.mu.RUnlock()
 	if cookieHeaderValue(header, "__Secure-1PSID") == "" ||
 		cookieHeaderValue(header, "__Secure-1PSIDTS") == "" {
@@ -168,6 +171,10 @@ func (c *Client) saveLiveSession() {
 		EnvHash:      c.envCookieHash,
 		UpdatedAt:    c.cookies.UpdatedAt,
 		Source:       c.cookies.Source,
+		AuthUser:     &authUser,
+		EnvAuthUser:  c.envAuthUser,
+		AccountID:    accountID,
+		AccountEmail: accountEmail,
 	}
 	c.cookies.mu.RUnlock()
 	c.writeSessionFile(saved)

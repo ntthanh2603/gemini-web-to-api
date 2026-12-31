@@ -41,7 +41,9 @@ type Client struct {
 	buildLabel             string
 	sessionID              string
 	language               string
-	generationID           string       // client session UUID used in model-selection headers
+	accountID              string // short SHA-256 hex of stable Google account ID (Gaia ID or email)
+	accountEmail           string // best-effort account email from WIZ_global_data; never logged
+	generationID           string // client session UUID used in model-selection headers
 	mu                     sync.RWMutex // protects session fields and cachedModels
 	healthy                bool
 	log                    *zap.Logger
@@ -78,6 +80,11 @@ type Client struct {
 	// envCookieHash fingerprints GEMINI_COOKIES, so a saved session is only
 	// reused after a restart while GEMINI_COOKIES is unchanged.
 	envCookieHash string
+	// envAuthUser is the normalized GEMINI_AUTH_USER this process started with.
+	envAuthUser string
+	// verifyAuthUser makes refreshSessionToken reject a page that Google served
+	// for another account slot than authUser; set when checking a pushed session.
+	verifyAuthUser bool
 	// sessionFileMu serializes writes of pushedSessionFile; lastSavedSession
 	// is the content last written, so unchanged sessions are not rewritten.
 	sessionFileMu    sync.Mutex
@@ -112,6 +119,8 @@ var (
 	sessionIDRegex           = regexp.MustCompile(`"FdrFJe":"([^"]+)"`)
 	nextURLRegex             = regexp.MustCompile(`(https://[A-Za-z0-9.\-]+/[^\s"'<>\\]+)`)
 	languageRegex            = regexp.MustCompile(`"TuX5cc":"([^"]+)"`)
+	accountGaiaIDRegex       = regexp.MustCompile(`"S06Grb":"([^"]+)"`)
+	accountEmailRegex        = regexp.MustCompile(`"oPEP7c":"([^"]+)"`)
 	imageURLRegex            = regexp.MustCompile(`(?i)(?:https?:)?//[^\s"'<>\\]+|(?:[a-z0-9.-]+\.)?googleusercontent\.com/[^\s"'<>\\]+`)
 )
 
@@ -143,12 +152,18 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 		refreshIntervalMinutes = defaultRefreshIntervalMinutes
 	}
 
+	authUser := strings.TrimSpace(cfg.Gemini.AuthUser)
+	if normalized, err := normalizeAuthUser(authUser); err == nil {
+		authUser = normalized
+	}
+
 	return &Client{
 		httpClient:             client,
 		cookies:                cookies,
 		videoJobTimeout:        time.Duration(cfg.Gemini.VideoTimeoutMinutes) * time.Minute,
 		configuredCookieHeader: strings.TrimSpace(cfg.Gemini.Cookies),
-		authUser:               strings.TrimSpace(cfg.Gemini.AuthUser),
+		authUser:               authUser,
+		envAuthUser:            authUser,
 		autoRefresh:            true,
 		refreshInterval:        time.Duration(refreshIntervalMinutes) * time.Minute,
 		stopRefresh:            make(chan struct{}),
@@ -300,6 +315,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	c.mu.RLock()
 	configuredCookieHeader := c.configuredCookieHeader // replaced by UpdateCookies
 	liveAtStart := c.cookieHeader
+	authUser := c.authUser
 	c.mu.RUnlock()
 	cookieStr := mergeCookieHeaders(extraCookies, configuredCookieHeader,
 		fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts))
@@ -343,7 +359,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	}
 
 	// 2. The main INIT hit
-	req2, _ := http.NewRequestWithContext(ctx, "GET", geminiAccountURL(EndpointInit, c.authUser)+"?hl=en", nil)
+	req2, _ := http.NewRequestWithContext(ctx, "GET", geminiAccountURL(EndpointInit, authUser)+"?hl=en", nil)
 	for k, v := range commonHeaders {
 		req2.Header.Set(k, v)
 	}
@@ -389,6 +405,10 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 		}
 	}
 
+	if c.verifyAuthUser && resp.Request != nil && !servedAuthUser(resp.Request.URL, authUser) {
+		return &CookieValidationError{Reason: "auth_user is not a signed-in account slot of these cookies"}
+	}
+
 	pushID := "feeds/mcudyrk2a4khkz"
 	if pushMatches := pushIDRegex.FindStringSubmatch(body); len(pushMatches) >= 2 {
 		pushID = pushMatches[1]
@@ -405,6 +425,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	if langMatches := languageRegex.FindStringSubmatch(body); len(langMatches) >= 2 {
 		language = langMatches[1]
 	}
+	accountID, accountEmail := extractAccountIdentity(body)
 
 	c.mu.Lock()
 	if c.generationID == "" {
@@ -412,7 +433,7 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	}
 	generationID := c.generationID
 	c.mu.Unlock()
-	models, skipped, err := fetchGeminiModels(ctx, hClient, matches[1], cookieStr, buildLabel, sessionID, language, generationID, c.authUser)
+	models, skipped, err := fetchGeminiModels(ctx, hClient, matches[1], cookieStr, buildLabel, sessionID, language, generationID, authUser)
 	if err != nil {
 		return fmt.Errorf("failed to discover Gemini models: %w", err)
 	}
@@ -436,6 +457,8 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	c.buildLabel = buildLabel
 	c.sessionID = sessionID
 	c.language = language
+	c.accountID = accountID
+	c.accountEmail = accountEmail
 	c.cachedModels = models
 	c.healthy = true
 	c.mu.Unlock()
@@ -651,6 +674,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	sessionID := c.sessionID
 	language := c.language
 	generationID := c.generationID
+	session := c.sessionLocked()
 	c.mu.Unlock()
 	if language == "" {
 		language = "en"
@@ -721,7 +745,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		if sessionID != "" {
 			queryValues.Set("f.sid", sessionID)
 		}
-		generateURL = geminiAccountURL(EndpointGenerate, c.authUser) + "?" + queryValues.Encode()
+		generateURL = geminiAccountURL(EndpointGenerate, session.authUser) + "?" + queryValues.Encode()
 		return formBody, generateURL, modelHeaders, nil
 	}
 
@@ -855,6 +879,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			)
 			continue
 		}
+		result.session = session
 		result.Model = selectedModel.ID
 		result.ModelID = selectedModel.ModelID
 		result.RequestedModel = strings.TrimSpace(config.Model)
@@ -894,7 +919,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				}
 				// Preferred path: signed download chain with domain-scoped cookies;
 				// falls back to the legacy direct-URL download.
-				encoded, downloadErr := c.downloadGeneratedImageFullSize(ctx, result.Images[i], cookieHdr)
+				encoded, downloadErr := c.downloadGeneratedImageFullSize(ctx, result.Images[i], cookieHdr, session.authUser)
 				if downloadErr != nil {
 					c.log.Warn("Full-size generated image download failed, falling back to direct URL", zap.Error(downloadErr))
 					encoded, downloadErr = c.downloadGeneratedImage(ctx, result.Images[i].URL, cookieHdr)
@@ -1091,8 +1116,8 @@ func (c *Client) downloadGeneratedImageChain(ctx context.Context, entryURL, cook
 // chat-response URL and follows the signed chain to fetch the image bytes.
 // The URL from the generation response is a preview; appending "=d-I" (plus
 // authuser/alr) starts the same redirect chain the web UI uses for downloads.
-func (c *Client) downloadGeneratedImageFullSize(ctx context.Context, image Image, cookieHeader string) (string, error) {
-	entry, err := buildDownloadEntryURL(image.URL, c.authUser)
+func (c *Client) downloadGeneratedImageFullSize(ctx context.Context, image Image, cookieHeader, authUser string) (string, error) {
+	entry, err := buildDownloadEntryURL(image.URL, authUser)
 	if err != nil {
 		return "", err
 	}
@@ -2028,6 +2053,44 @@ var DefaultHeaders = map[string]string{
 	"X-Same-Domain": "1",
 }
 
+// geminiSession is the request-facing session state of one account slot. Its
+// fields belong together: a token or conversation of one slot is not valid on
+// another.
+type geminiSession struct {
+	token, cookieHeader, buildLabel, sessionID, language, authUser, generationID string
+}
+
+// sessionLocked snapshots the live session; the caller holds c.mu.
+func (c *Client) sessionLocked() geminiSession {
+	return geminiSession{
+		token: c.at, cookieHeader: c.cookieHeader, buildLabel: c.buildLabel, sessionID: c.sessionID,
+		language: c.language, authUser: c.authUser, generationID: c.generationID,
+	}
+}
+
+// followSession updates s to the live session while that is still the same
+// account, so a long job keeps up with refreshes. After a switch, s stays on its
+// own account and only takes newer cookies of the same browser session.
+func (c *Client) followSession(s *geminiSession) {
+	c.mu.RLock()
+	live := c.sessionLocked()
+	c.mu.RUnlock()
+	if cookieHeaderValue(live.cookieHeader, "__Secure-1PSID") != cookieHeaderValue(s.cookieHeader, "__Secure-1PSID") {
+		return
+	}
+	if live.authUser == s.authUser {
+		*s = live
+		return
+	}
+	s.cookieHeader = live.cookieHeader
+}
+
+// servedAuthUser reports whether page, the final URL after redirects, still
+// belongs to the requested account slot.
+func servedAuthUser(page *url.URL, authUser string) bool {
+	return authUser == "" || strings.HasPrefix(page.Path+"/", "/u/"+authUser+"/")
+}
+
 func geminiAccountURL(endpoint, authUser string) string {
 	if authUser == "" {
 		return endpoint
@@ -2040,4 +2103,42 @@ func geminiSourcePath(authUser string) string {
 		return "/app"
 	}
 	return "/u/" + authUser + "/app"
+}
+
+// extractAccountIdentity performs best-effort extraction of the active Google
+// account's stable Gaia ID (S06Grb) and email (oPEP7c) from the Gemini Web
+// HTML. Missing or malformed keys never fail authentication.
+func extractAccountIdentity(body string) (accountID, accountEmail string) {
+	gaiaID := ""
+	if m := accountGaiaIDRegex.FindStringSubmatch(body); len(m) >= 2 {
+		candidate := strings.TrimSpace(m[1])
+		if isDigits(candidate) {
+			gaiaID = candidate
+		}
+	}
+	if m := accountEmailRegex.FindStringSubmatch(body); len(m) >= 2 {
+		candidate := strings.TrimSpace(m[1])
+		if strings.Contains(candidate, "@") && !strings.ContainsAny(candidate, " \t\r\n") {
+			accountEmail = strings.ToLower(candidate)
+		}
+	}
+	switch {
+	case gaiaID != "":
+		accountID = cookieFingerprint(gaiaID)
+	case accountEmail != "":
+		accountID = cookieFingerprint(accountEmail)
+	}
+	return accountID, accountEmail
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
