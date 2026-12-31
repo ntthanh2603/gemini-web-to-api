@@ -73,7 +73,7 @@ function parseGeminiAuthUserFromUrl(rawUrl) {
     const match = u.pathname.match(/^\/u\/(\d+)(?:\/|$)/);
     return {
       isGemini: true,
-      authUser: match ? normalizeAuthUser(match[1]) : ""
+      authUser: normalizeAuthUser(match ? match[1] : u.searchParams.get("authuser"))
     };
   } catch {
     return { isGemini: false, authUser: "" };
@@ -96,6 +96,16 @@ async function detectActiveTabSlot() {
 
 function normalizeUrl(url) {
   return (url || DEFAULT_SERVER_URL).trim().replace(/\/+$/, "");
+}
+
+// Plain http is only safe on this machine: requests carry the Google session and API key.
+function isInsecureRemoteUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function showMessage(text, kind = "ok") {
@@ -134,12 +144,11 @@ function updateSwitchState() {
     switchBtn.textContent = "Switching...";
     return;
   }
-  if (isAlreadyActive()) {
-    switchBtn.disabled = true;
-    switchBtn.textContent = `Already Active (${formatAccountNumber(currentTabAuthUser)})`;
-    return;
-  }
-  switchBtn.textContent = "Switch to This Account";
+  // The status endpoint does not report session health, so a matching session can
+  // still be expired: keep re-pushing possible (the server no-ops if it is healthy).
+  switchBtn.textContent = isAlreadyActive()
+    ? `Re-sync This Account (${formatAccountNumber(currentTabAuthUser)})`
+    : "Switch to This Account";
   switchBtn.disabled = !(sessionReady && currentTabIsGemini && currentConfig.apiKey);
 }
 
@@ -431,10 +440,6 @@ async function switchAccount() {
     showMessage("Enter Admin API Key in Settings.", "err");
     return;
   }
-  if (isAlreadyActive()) {
-    updateSwitchState();
-    return;
-  }
 
   isSwitching = true;
   updateSwitchState();
@@ -527,8 +532,13 @@ settingsToggle.addEventListener("click", () => {
 });
 
 saveSettingsBtn.addEventListener("click", async () => {
+  const serverUrl = normalizeUrl(serverUrlInput.value);
+  if (isInsecureRemoteUrl(serverUrl)) {
+    showMessage("Use https:// for a server that is not on this computer.", "err");
+    return;
+  }
   currentConfig = {
-    serverUrl: normalizeUrl(serverUrlInput.value),
+    serverUrl,
     apiKey: apiKeyInput.value.trim()
   };
   await chrome.storage.local.set(currentConfig);

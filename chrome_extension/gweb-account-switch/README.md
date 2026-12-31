@@ -7,7 +7,7 @@ A minimal Manifest V3 Chrome extension for **1-Click account switching** against
 - **1-Click Push**: Switches the running server to the exact Google account of the currently active `gemini.google.com` tab (no background worker, no auto-push).
 - **Multi-login slot support (`#1`, `#2`, `#3`, ...)**: Detects the active tab's Google multi-login slot and sends `{ cookies, auth_user }` to `POST /admin/cookies`. Non-Gemini tabs disable switching to prevent accidental slot mismatches.
 - **Live account status**: Displays a color-coded status chip (`<account_id> • #N`) — green when connected, red on errors (`Rate limited (429)`, `Auth failed`, `HTTP 4xx/5xx`), gray when neutral (`Offline`, `Set API Key`) — alongside the active account email returned by the server.
-- **Duplicate & rate-limit protection**: Computes a local 12-char SHA-256 fingerprint of the active tab's `__Secure-1PSID` via Web Crypto and disables the switch button (`Already Active (#N)`) when the server is already running that exact healthy session. Also guards against double-clicks and reports `HTTP 429` cleanly.
+- **Re-sync & rate-limit protection**: Computes a local 12-char SHA-256 fingerprint of the active tab's `__Secure-1PSID` via Web Crypto and shows `Re-sync This Account (#N)` when the server already uses that session, so an expired session can be refreshed; the server skips the push if the session is still healthy. Also guards against double-clicks and reports `HTTP 429` cleanly.
 - **5-minute model cache**: Caches `/openai/v1/models` in `chrome.storage.local` for 5 minutes and only refreshes when expired, when the account changes, or immediately after a switch.
 
 ## Permissions
@@ -25,7 +25,7 @@ No `background.js` service worker is included, and no data is sent anywhere exce
 2. Open `chrome://extensions` in Chrome (or any Chromium browser).
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select `chrome_extension/gweb-account-switch`.
-5. Open the extension popup, click **Settings**, enter your **Server URL** (default: `http://127.0.0.1:4981`) and **Admin API Key**, then click **Save Settings**.
+5. Open the extension popup, click **Settings**, enter your **Server URL** (default: `http://127.0.0.1:4981`; servers on another machine need `https://`) and **Admin API Key**, then click **Save Settings**.
 
 ## Usage
 
