@@ -58,6 +58,10 @@ type GeminiConfig struct {
 	// not. 0 disables the gap.
 	MinGapMs int
 	MaxGapMs int
+	// SSEKeepAliveSeconds is both the grace period before flushing SSE
+	// response headers and the interval between ": keep-alive" SSE comments
+	// while waiting for slow upstream replies (default 15, 0 disables).
+	SSEKeepAliveSeconds int
 }
 
 type ClaudeConfig struct {
@@ -100,6 +104,7 @@ const (
 	defaultGeminiMaxGapMs               = 0
 	defaultGeminiMaxConcurrent          = 0
 	defaultGeminiConcurrencyWaitSeconds = 120
+	defaultGeminiSSEKeepAliveSeconds    = 15
 )
 
 func New() (*Config, error) {
@@ -165,6 +170,7 @@ func New() (*Config, error) {
 	if cfg.Gemini.MaxGapMs < cfg.Gemini.MinGapMs {
 		cfg.Gemini.MaxGapMs = cfg.Gemini.MinGapMs
 	}
+	cfg.Gemini.SSEKeepAliveSeconds = max(getEnvInt("GEMINI_SSE_KEEPALIVE_SECONDS", defaultGeminiSSEKeepAliveSeconds), 0)
 
 	// Validate configuration
 	if err := cfg.Validate(); err != nil {

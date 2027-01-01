@@ -41,9 +41,9 @@ type Client struct {
 	buildLabel             string
 	sessionID              string
 	language               string
-	accountID              string // short SHA-256 hex of stable Google account ID (Gaia ID or email)
-	accountEmail           string // best-effort account email from WIZ_global_data; never logged
-	generationID           string // client session UUID used in model-selection headers
+	accountID              string       // short SHA-256 hex of stable Google account ID (Gaia ID or email)
+	accountEmail           string       // best-effort account email from WIZ_global_data; never logged
+	generationID           string       // client session UUID used in model-selection headers
 	mu                     sync.RWMutex // protects session fields and cachedModels
 	healthy                bool
 	log                    *zap.Logger
@@ -804,6 +804,9 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		httpResp, err := plainClient.Do(httpReq)
 		httpDuration := time.Since(httpStart)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			c.log.Warn("Generate request failed, will retry",
 				zap.Error(err),
 				zap.Duration("http_duration", httpDuration),

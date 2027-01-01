@@ -10,6 +10,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"strings"
 	"time"
 
 	models "gemini-web-to-api/internal/commons/models"
@@ -22,16 +23,30 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	defaultSSEKeepAliveInterval = 15 * time.Second
+	workerStopGraceTimeout      = 5 * time.Second
+)
+
 type OpenAIController struct {
-	service *OpenAIService
-	log     *zap.Logger
+	service              *OpenAIService
+	log                  *zap.Logger
+	sseKeepAliveInterval time.Duration
 }
 
 func NewOpenAIController(service *OpenAIService, log *zap.Logger) *OpenAIController {
 	return &OpenAIController{
-		service: service,
-		log:     log,
+		service:              service,
+		log:                  log,
+		sseKeepAliveInterval: defaultSSEKeepAliveInterval,
 	}
+}
+
+// SetSSEKeepAliveInterval configures both the grace period before flushing SSE
+// headers and the interval between ": keep-alive" SSE comments. A non-positive
+// duration disables early header flushing and keep-alive comments.
+func (h *OpenAIController) SetSSEKeepAliveInterval(d time.Duration) {
+	h.sseKeepAliveInterval = d
 }
 
 // SetLogger sets the logger for this handler
@@ -141,45 +156,15 @@ func (h *OpenAIController) HandleChatCompletions(c fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(utils.ErrorToResponse(fmt.Errorf("invalid request body: %w", err), "invalid_request_error"))
 	}
 	if err := h.service.ValidateChatCompletion(req); err != nil {
+		var modelErr *providers.ModelSelectionError
+		if errors.As(err, &modelErr) && modelErr.Unavailable {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(utils.ErrorToResponse(err, "service_unavailable"))
+		}
 		return c.Status(fiber.StatusBadRequest).JSON(utils.ErrorToResponse(err, "invalid_request_error"))
 	}
 
 	if req.Stream {
-		c.Set("Content-Type", "text/event-stream")
-		c.Set("Cache-Control", "no-cache")
-		c.Set("Connection", "keep-alive")
-		c.Set("X-Accel-Buffering", "no")
-
-		server.SetBodyStreamWriter(c, func(w *bufio.Writer) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-
-			err := h.service.CreateChatCompletionStream(ctx, req, func(chunk dto.ChatCompletionChunk) bool {
-				return utils.SendSSEEvent(w, h.log, chunk)
-			})
-			if err != nil {
-				h.logRequestError("CreateChatCompletionStream failed", err, req.Model)
-				errChunk := dto.ChatCompletionChunk{
-					ID:      fmt.Sprintf("chatcmpl-err-%d", time.Now().UnixNano()),
-					Object:  "chat.completion.chunk",
-					Created: time.Now().Unix(),
-					Model:   req.Model,
-					Choices: []dto.ChunkChoice{{
-						Index:        0,
-						Delta:        dto.ChatCompletionChunkDelta{Content: fmt.Sprintf("[ERROR] %s", err.Error())},
-						FinishReason: "stop",
-					}},
-				}
-				utils.SendSSEEvent(w, h.log, errChunk)
-				_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
-				_ = w.Flush()
-				return
-			}
-			_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
-			_ = w.Flush()
-		})
-
-		return nil
+		return h.handleChatCompletionStream(c, req)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -192,6 +177,173 @@ func (h *OpenAIController) HandleChatCompletions(c fiber.Ctx) error {
 	}
 
 	return c.JSON(response)
+}
+
+type chatCompletionResult struct {
+	response *dto.ChatCompletionResponse
+	err      error
+}
+
+func setSSEHeaders(c fiber.Ctx) {
+	c.Set("Content-Type", "text/event-stream")
+	c.Set("Cache-Control", "no-cache")
+	c.Set("Connection", "keep-alive")
+	c.Set("X-Accel-Buffering", "no")
+}
+
+func writeSSEKeepAlive(w *bufio.Writer) error {
+	if _, err := w.WriteString(": keep-alive\n\n"); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
+func waitForWorkerStop(cancel context.CancelFunc, workerDone <-chan struct{}) {
+	cancel()
+	stopTimer := time.NewTimer(workerStopGraceTimeout)
+	defer stopTimer.Stop()
+	select {
+	case <-workerDone:
+	case <-stopTimer.C:
+	}
+}
+
+func openAIStreamErrorPayload(err error) fiber.Map {
+	errType := "server_error"
+	errCode := "upstream_error"
+	var modelErr *providers.ModelSelectionError
+	var rejected *providers.RequestRejectedError
+	switch {
+	case errors.As(err, &modelErr) && modelErr.Unavailable:
+		errType = "service_unavailable"
+		errCode = "session_unavailable"
+	case errors.As(err, &modelErr):
+		errType = "invalid_request_error"
+		errCode = "invalid_model"
+	case errors.As(err, &rejected) && rejected.IsInvalidRequest():
+		errType = "invalid_request_error"
+		errCode = "invalid_request"
+	case errors.Is(err, context.DeadlineExceeded):
+		errType = "timeout_error"
+		errCode = "upstream_timeout"
+	case errors.Is(err, ErrInvalidToolCall):
+		errType = "api_error"
+		errCode = "invalid_tool_call"
+	default:
+		msg := strings.ToLower(err.Error())
+		switch {
+		case strings.Contains(msg, "429") || strings.Contains(msg, "rate limit") || strings.Contains(msg, "too many requests"):
+			errType = "rate_limit_error"
+			errCode = "rate_limit_exceeded"
+		case strings.Contains(msg, "cookie") || strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "401") || strings.Contains(msg, "session"):
+			errType = "authentication_error"
+			errCode = "session_expired"
+		}
+	}
+	return fiber.Map{
+		"error": fiber.Map{
+			"message": err.Error(),
+			"type":    errType,
+			"code":    errCode,
+		},
+	}
+}
+
+func (h *OpenAIController) handleChatCompletionStream(c fiber.Ctx, req dto.ChatCompletionRequest) error {
+	keepAlive := h.sseKeepAliveInterval
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	resCh := make(chan chatCompletionResult, 1)
+	workerDone := make(chan struct{})
+
+	go func() {
+		defer close(workerDone)
+		resp, err := h.service.CreateChatCompletion(ctx, req)
+		resCh <- chatCompletionResult{response: resp, err: err}
+	}()
+
+	// Phase 1: Grace period (or full wait when keep-alive is disabled).
+	// Headers have not been flushed yet, so fast upstream errors return real
+	// HTTP 4xx/5xx status codes.
+	var graceCh <-chan time.Time
+	if keepAlive > 0 {
+		graceTimer := time.NewTimer(keepAlive)
+		defer graceTimer.Stop()
+		graceCh = graceTimer.C
+	}
+
+	select {
+	case res := <-resCh:
+		cancel()
+		<-workerDone
+		if res.err != nil {
+			h.logRequestError("CreateChatCompletionStream failed", res.err, req.Model)
+			return openAIRequestError(c, res.err)
+		}
+		setSSEHeaders(c)
+		server.SetBodyStreamWriter(c, func(w *bufio.Writer) {
+			streamCtx, streamCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer streamCancel()
+			h.service.StreamChatCompletionResponse(streamCtx, req, res.response, func(chunk dto.ChatCompletionChunk) bool {
+				return utils.SendSSEEvent(w, h.log, chunk)
+			})
+			_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
+			_ = w.Flush()
+		})
+		return nil
+
+	case <-c.Context().Done():
+		waitForWorkerStop(cancel, workerDone)
+		return c.Context().Err()
+
+	case <-graceCh:
+		// Still generating after the grace period: open the SSE stream,
+		// flush HTTP 200 OK + ": keep-alive", and keep pinging every interval.
+		// Writing/flushing also detects client disconnects on fasthttp.
+		setSSEHeaders(c)
+		server.SetBodyStreamWriter(c, func(w *bufio.Writer) {
+			defer cancel()
+
+			if err := writeSSEKeepAlive(w); err != nil {
+				h.log.Info("SSE client disconnected on initial keep-alive, canceling upstream request",
+					zap.String("model", req.Model), zap.Error(err))
+				waitForWorkerStop(cancel, workerDone)
+				return
+			}
+
+			ticker := time.NewTicker(keepAlive)
+			defer ticker.Stop()
+
+			var res chatCompletionResult
+			for {
+				select {
+				case res = <-resCh:
+					goto done
+				case <-ticker.C:
+					if err := writeSSEKeepAlive(w); err != nil {
+						h.log.Info("SSE client disconnected during keep-alive, canceling upstream request",
+							zap.String("model", req.Model), zap.Error(err))
+						waitForWorkerStop(cancel, workerDone)
+						return
+					}
+				}
+			}
+
+		done:
+			<-workerDone
+			if res.err != nil {
+				h.logRequestError("CreateChatCompletionStream failed after headers flushed", res.err, req.Model)
+				utils.SendSSEEvent(w, h.log, openAIStreamErrorPayload(res.err))
+				return
+			}
+
+			h.service.StreamChatCompletionResponse(ctx, req, res.response, func(chunk dto.ChatCompletionChunk) bool {
+				return utils.SendSSEEvent(w, h.log, chunk)
+			})
+			_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
+			_ = w.Flush()
+		})
+		return nil
+	}
 }
 
 // HandleImageGenerations accepts image generation requests in OpenAI format
