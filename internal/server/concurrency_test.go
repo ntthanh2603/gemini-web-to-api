@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
@@ -89,4 +90,39 @@ func TestConcurrencyLimitDisabled(t *testing.T) {
 	if resp.StatusCode != fiber.StatusOK {
 		t.Fatalf("got status %d, want %d", resp.StatusCode, fiber.StatusOK)
 	}
+}
+
+func TestConcurrencyLimitExitsOnContextCancel(t *testing.T) {
+	app := fiber.New()
+	release := make(chan struct{})
+	var reqCount atomic.Int32
+
+	app.Get("/v1/test", func(c fiber.Ctx) error {
+		if reqCount.Add(1) == 2 {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			defer cancel()
+			c.SetContext(ctx)
+		}
+		return c.Next()
+	}, concurrencyLimit(1, 5*time.Second, zap.NewNop()), func(c fiber.Ctx) error {
+		<-release
+		return c.SendString("ok")
+	})
+
+	held := make(chan struct{})
+	go func() {
+		_, _ = app.Test(httptest.NewRequest("GET", "/v1/test", nil))
+		close(held)
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	_, _ = app.Test(httptest.NewRequest("GET", "/v1/test", nil))
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("queued request took %v after context cancel, want < 500ms", elapsed)
+	}
+
+	close(release)
+	<-held
 }

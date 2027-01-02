@@ -143,6 +143,8 @@ func concurrencyLimit(max int, waitFor time.Duration, log *zap.Logger) fiber.Han
 		select {
 		case sem <- struct{}{}:
 			return run(c)
+		case <-c.Context().Done():
+			return c.Context().Err()
 		case <-timer.C:
 			log.Info("Rejected request over concurrency limit", zap.String("remote_ip", c.IP()), zap.Int("max_in_flight", max))
 			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{

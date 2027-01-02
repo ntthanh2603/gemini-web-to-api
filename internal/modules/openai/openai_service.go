@@ -464,7 +464,13 @@ func (s *OpenAIService) CreateChatCompletionStream(ctx context.Context, req dto.
 	if err != nil {
 		return err
 	}
+	s.StreamChatCompletionResponse(ctx, req, response, onEvent)
+	return nil
+}
 
+// StreamChatCompletionResponse streams an already-completed chat response as
+// OpenAI SSE chunks via onEvent.
+func (s *OpenAIService) StreamChatCompletionResponse(ctx context.Context, req dto.ChatCompletionRequest, response *dto.ChatCompletionResponse, onEvent func(dto.ChatCompletionChunk) bool) {
 	chunkID := response.ID
 	created := response.Created
 	choice := response.Choices[0]
@@ -510,7 +516,7 @@ func (s *OpenAIService) CreateChatCompletionStream(ctx context.Context, req dto.
 				Model:   response.Model,
 				Choices: []dto.ChunkChoice{{Index: 0, Delta: delta}},
 			}) {
-				return nil
+				return
 			}
 		}
 
@@ -522,7 +528,7 @@ func (s *OpenAIService) CreateChatCompletionStream(ctx context.Context, req dto.
 			Model:   response.Model,
 			Choices: []dto.ChunkChoice{{Index: 0, FinishReason: "tool_calls"}},
 		})
-		return nil
+		return
 	}
 
 	// Case 2: Regular Text
@@ -545,10 +551,10 @@ func (s *OpenAIService) CreateChatCompletionStream(ctx context.Context, req dto.
 					Delta: delta,
 				}},
 			}) {
-				return nil
+				return
 			}
 			if !utils.SleepWithCancel(ctx, 30*time.Millisecond) {
-				return nil
+				return
 			}
 		}
 	}
@@ -567,10 +573,10 @@ func (s *OpenAIService) CreateChatCompletionStream(ctx context.Context, req dto.
 			Model:   response.Model,
 			Choices: []dto.ChunkChoice{{Index: 0, Delta: delta}},
 		}) {
-			return nil
+			return
 		}
 		if !utils.SleepWithCancel(ctx, 30*time.Millisecond) {
-			return nil
+			return
 		}
 	}
 
@@ -583,7 +589,7 @@ func (s *OpenAIService) CreateChatCompletionStream(ctx context.Context, req dto.
 		Choices: []dto.ChunkChoice{{Index: 0, Delta: dto.ChatCompletionChunkDelta{Canvases: choice.Message.Canvases}, FinishReason: choice.FinishReason}},
 	})
 
-	return nil
+	return
 }
 
 type toolBridgePayload struct {
