@@ -124,6 +124,36 @@ body {
   gap: 4px;
 }
 
+.server-active-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-check {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.45;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-check:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d63ed;
+}
+
+.btn-check:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .row-models {
   align-items: flex-start;
 }
@@ -147,6 +177,10 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.active-email-err {
+  color: #b91c1c;
 }
 
 .badge {
@@ -202,7 +236,7 @@ body {
 }
 
 .chip-id {
-  max-width: 190px;
+  max-width: 170px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

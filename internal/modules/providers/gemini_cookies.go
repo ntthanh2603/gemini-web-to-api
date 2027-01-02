@@ -44,12 +44,16 @@ const (
 
 // CookieUpdateResult reports what UpdateCookies did.
 type CookieUpdateResult struct {
-	Status       CookieUpdateStatus
-	UpdatedAt    time.Time
-	Source       string
-	AuthUser     string
-	AccountID    string
-	AccountEmail string
+	Status            CookieUpdateStatus
+	UpdatedAt         time.Time
+	Source            string
+	AuthUser          string
+	AccountID         string
+	AccountEmail      string
+	PSIDTSFingerprint string
+	Healthy           bool
+	LastError         string
+	LastCheckedAt     time.Time
 }
 
 // CookieValidationError reports a pushed cookie set that was rejected. The
@@ -99,6 +103,15 @@ type CookieStatus struct {
 	// the Gemini Web HTML. It is never logged and only returned on the
 	// authenticated admin endpoints.
 	AccountEmail string
+	// PSIDTSFingerprint is the first cookieFingerprintLen hex characters of the
+	// SHA-256 of __Secure-1PSIDTS, used to detect local browser session rotation.
+	PSIDTSFingerprint string
+	// Healthy reports whether the live session passed its last verification.
+	Healthy bool
+	// LastError is a sanitized short reason when Healthy is false.
+	LastError string
+	// LastCheckedAt is when the live session was last verified with Google.
+	LastCheckedAt time.Time
 }
 
 // normalizeAuthUser canonicalizes a Google multi-login slot so "" and "0" both
@@ -175,6 +188,7 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string, authUse
 	currentAuthUser := c.authUser
 	currentAccountID := c.accountID
 	currentAccountEmail := c.accountEmail
+	currentLastCheckedAt := c.lastCheckedAt
 	c.mu.RUnlock()
 	if authUser == nil {
 		normalizedAuthUser = currentAuthUser
@@ -185,12 +199,15 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string, authUse
 			zap.String("source", CookieSourceAdminAPI),
 			zap.String("auth_user", currentAuthUser))
 		return CookieUpdateResult{
-			Status:       CookieUpdateNoop,
-			UpdatedAt:    currentUpdatedAt,
-			Source:       currentSource,
-			AuthUser:     currentAuthUser,
-			AccountID:    currentAccountID,
-			AccountEmail: currentAccountEmail,
+			Status:            CookieUpdateNoop,
+			UpdatedAt:         currentUpdatedAt,
+			Source:            currentSource,
+			AuthUser:          currentAuthUser,
+			AccountID:         currentAccountID,
+			AccountEmail:      currentAccountEmail,
+			PSIDTSFingerprint: cookieFingerprint(currentPSIDTS),
+			Healthy:           true,
+			LastCheckedAt:     currentLastCheckedAt,
 		}, nil
 	}
 
@@ -245,6 +262,8 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string, authUse
 	accountID := c.accountID
 	accountEmail := c.accountEmail
 	c.healthy = true
+	c.lastError = ""
+	c.lastCheckedAt = updatedAt
 	c.mu.Unlock()
 
 	if probe != nil {
@@ -255,18 +274,25 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string, authUse
 	// the refresh loop.
 	c.ensureAutoRefresh()
 
+	c.cookies.mu.RLock()
+	psidtsFingerprint := cookieFingerprint(c.cookies.Secure1PSIDTS)
+	c.cookies.mu.RUnlock()
+
 	c.log.Info("Gemini session cookies updated",
 		zap.String("source", CookieSourceAdminAPI),
 		zap.String("auth_user", normalizedAuthUser),
 		zap.Time("updated_at", updatedAt))
 
 	return CookieUpdateResult{
-		Status:       CookieUpdateApplied,
-		UpdatedAt:    updatedAt,
-		Source:       CookieSourceAdminAPI,
-		AuthUser:     normalizedAuthUser,
-		AccountID:    accountID,
-		AccountEmail: accountEmail,
+		Status:            CookieUpdateApplied,
+		UpdatedAt:         updatedAt,
+		Source:            CookieSourceAdminAPI,
+		AuthUser:          normalizedAuthUser,
+		AccountID:         accountID,
+		AccountEmail:      accountEmail,
+		PSIDTSFingerprint: psidtsFingerprint,
+		Healthy:           true,
+		LastCheckedAt:     updatedAt,
 	}, nil
 }
 
@@ -274,6 +300,7 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string, authUse
 func (c *Client) CookieStatus() CookieStatus {
 	c.cookies.mu.RLock()
 	fingerprint := cookieFingerprint(c.cookies.Secure1PSID)
+	psidtsFingerprint := cookieFingerprint(c.cookies.Secure1PSIDTS)
 	updatedAt := c.cookies.UpdatedAt
 	source := c.cookies.Source
 	c.cookies.mu.RUnlock()
@@ -281,6 +308,9 @@ func (c *Client) CookieStatus() CookieStatus {
 	authUser := c.authUser
 	accountID := c.accountID
 	accountEmail := c.accountEmail
+	healthy := c.healthy
+	lastError := c.lastError
+	lastCheckedAt := c.lastCheckedAt
 	c.mu.RUnlock()
 
 	age := time.Duration(0)
@@ -291,14 +321,111 @@ func (c *Client) CookieStatus() CookieStatus {
 	}
 
 	return CookieStatus{
-		Fingerprint:  fingerprint,
-		CacheAge:     age,
-		UpdatedAt:    updatedAt,
-		Source:       source,
-		AuthUser:     authUser,
-		AccountID:    accountID,
-		AccountEmail: accountEmail,
+		Fingerprint:       fingerprint,
+		PSIDTSFingerprint: psidtsFingerprint,
+		CacheAge:          age,
+		UpdatedAt:         updatedAt,
+		Source:            source,
+		AuthUser:          authUser,
+		AccountID:         accountID,
+		AccountEmail:      accountEmail,
+		Healthy:           healthy,
+		LastError:         lastError,
+		LastCheckedAt:     lastCheckedAt,
 	}
+}
+
+// CheckSession runs a single live Google verification against the currently
+// loaded session, updates health metadata, and returns the updated status.
+// Validation rejections mark the session unhealthy and return the updated
+// status with a nil error; transient network failures return
+// *CookieSessionCheckError without overwriting the current healthy flag.
+func (c *Client) CheckSession(ctx context.Context) (CookieStatus, error) {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+
+	c.cookies.mu.RLock()
+	psid := c.cookies.Secure1PSID
+	psidts := c.cookies.Secure1PSIDTS
+	c.cookies.mu.RUnlock()
+
+	if psid == "" {
+		return CookieStatus{}, nil
+	}
+
+	c.mu.RLock()
+	header := c.cookieHeader
+	if header == "" {
+		header = c.configuredCookieHeader
+	}
+	authUser := c.authUser
+	c.mu.RUnlock()
+
+	if header == "" {
+		header = fmt.Sprintf("__Secure-1PSID=%s; __Secure-1PSIDTS=%s", psid, psidts)
+	}
+
+	probe, err := c.checkSession(ctx, header, psid, psidts, authUser)
+	checkedAt := time.Now()
+	if err != nil {
+		var checkErr *CookieSessionCheckError
+		if errors.As(err, &checkErr) {
+			return c.CookieStatus(), checkErr
+		}
+		c.mu.Lock()
+		c.healthy = false
+		c.lastError = sanitizeSessionError(err)
+		c.lastCheckedAt = checkedAt
+		c.mu.Unlock()
+		c.log.Warn("Manual Gemini session check failed; marking session unhealthy",
+			zap.String("reason", sanitizeSessionError(err)))
+		return c.CookieStatus(), nil
+	}
+
+	c.mu.Lock()
+	if probe != nil {
+		c.configuredCookieHeader = probe.cookieHeader
+		c.at = probe.at
+		c.pushID = probe.pushID
+		c.buildLabel = probe.buildLabel
+		c.sessionID = probe.sessionID
+		c.language = probe.language
+		c.accountID = probe.accountID
+		c.accountEmail = probe.accountEmail
+		c.cachedModels = probe.cachedModels
+		c.cookieHeader = probe.cookieHeader
+	}
+	c.healthy = true
+	c.lastError = ""
+	c.lastCheckedAt = checkedAt
+	c.mu.Unlock()
+
+	if probe != nil {
+		c.syncCookiePair(probe.cookieHeader)
+		c.saveLiveSession()
+	}
+
+	c.log.Info("Manual Gemini session check succeeded",
+		zap.String("auth_user", authUser))
+	return c.CookieStatus(), nil
+}
+
+// sanitizeSessionError converts a raw session check error into a short,
+// secret-free reason safe for returning on the admin status endpoints.
+func sanitizeSessionError(err error) string {
+	if err == nil {
+		return ""
+	}
+	classified := classifySessionError(err)
+	var invalid *CookieValidationError
+	if errors.As(classified, &invalid) {
+		return invalid.Reason
+	}
+	var check *CookieSessionCheckError
+	if errors.As(classified, &check) {
+		return "could not reach Google to verify session"
+	}
+	return "session verification failed"
 }
 
 // checkSession runs the same live Google check Init performs. On success it

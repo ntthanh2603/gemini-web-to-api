@@ -51,6 +51,7 @@ func (h *Controller) Register(app *fiber.App) {
 
 	app.Post("/admin/cookies", h.HandleUpdateCookies)
 	app.Get("/admin/cookies", h.HandleCookieStatus)
+	app.Post("/admin/cookies/check", h.HandleCheckCookies)
 	h.log.Info("Cookie update endpoint enabled", zap.String("path", "/admin/cookies"))
 }
 
@@ -79,12 +80,16 @@ func (h *Controller) HandleUpdateCookies(c fiber.Ctx) error {
 	}
 
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
-		"status":        string(result.Status),
-		"source":        result.Source,
-		"updated_at":    formatTime(result.UpdatedAt),
-		"auth_user":     result.AuthUser,
-		"account_id":    result.AccountID,
-		"account_email": result.AccountEmail,
+		"status":             string(result.Status),
+		"source":             result.Source,
+		"updated_at":         formatTime(result.UpdatedAt),
+		"auth_user":          result.AuthUser,
+		"account_id":         result.AccountID,
+		"account_email":      result.AccountEmail,
+		"psidts_fingerprint": result.PSIDTSFingerprint,
+		"healthy":            result.Healthy,
+		"last_error":         result.LastError,
+		"last_checked_at":    formatTime(result.LastCheckedAt),
 	})
 }
 
@@ -101,20 +106,59 @@ func (h *Controller) HandleCookieStatus(c fiber.Ctx) error {
 		})
 	}
 
+	return c.Status(fiber.StatusOK).JSON(cookieStatusPayload(status))
+}
+
+// HandleCheckCookies runs a single on-demand Google verification against the
+// currently loaded session and returns the updated status. Unlike GET
+// /admin/cookies, this route is rate-limited by the global limiter.
+func (h *Controller) HandleCheckCookies(c fiber.Ctx) error {
+	if !h.authorize(c) {
+		return nil
+	}
+
+	status, err := h.client.CheckSession(c.Context())
+	if err != nil {
+		var check *providers.CookieSessionCheckError
+		if errors.As(err, &check) {
+			h.log.Warn("Could not verify active session with Google", zap.Error(check))
+			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
+				"error": "could not verify active session with Google",
+			})
+		}
+		h.log.Error("Unexpected session check failure", zap.Error(err))
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "session check failed",
+		})
+	}
+	if status.Fingerprint == "" {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": "no active Gemini session",
+		})
+	}
+
+	return c.Status(fiber.StatusOK).JSON(cookieStatusPayload(status))
+}
+
+func cookieStatusPayload(status providers.CookieStatus) fiber.Map {
 	ageSeconds := int64(status.CacheAge.Seconds())
 	if ageSeconds < 0 {
 		ageSeconds = 0
 	}
 
-	return c.Status(fiber.StatusOK).JSON(fiber.Map{
-		"psid_fingerprint":  status.Fingerprint,
-		"cache_age_seconds": ageSeconds,
-		"updated_at":        formatTime(status.UpdatedAt),
-		"source":            status.Source,
-		"auth_user":         status.AuthUser,
-		"account_id":        status.AccountID,
-		"account_email":     status.AccountEmail,
-	})
+	return fiber.Map{
+		"psid_fingerprint":   status.Fingerprint,
+		"psidts_fingerprint": status.PSIDTSFingerprint,
+		"cache_age_seconds":  ageSeconds,
+		"updated_at":         formatTime(status.UpdatedAt),
+		"source":             status.Source,
+		"auth_user":          status.AuthUser,
+		"account_id":         status.AccountID,
+		"account_email":      status.AccountEmail,
+		"healthy":            status.Healthy,
+		"last_error":         status.LastError,
+		"last_checked_at":    formatTime(status.LastCheckedAt),
+	}
 }
 
 // writeUpdateError maps provider errors onto short, secret-free responses.

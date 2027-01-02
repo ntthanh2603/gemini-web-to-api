@@ -20,7 +20,7 @@
           </svg>
         </div>
         <div class="title-group">
-          <div class="title">GWeb Account Switch <span class="ver">v1.2</span></div>
+          <div class="title">GWeb Account Switch <span class="ver">v1.3</span></div>
           <div class="server-line">
             <span id="serverDot" class="dot dot-muted"></span>
             <span id="serverPill" class="pill-url">127.0.0.1:4981</span>
@@ -37,7 +37,10 @@
       <div class="divider"></div>
       <div class="active-block">
         <div class="row">
-          <span class="label">Server Active</span>
+          <div class="server-active-label">
+            <span class="label">Server Active</span>
+            <button id="checkBtn" class="btn-check" type="button" title="Verify active session with Google" disabled>Check</button>
+          </div>
           <span id="serverChip" class="chip chip-id">—</span>
         </div>
         <div id="serverActiveEmail" class="active-email hidden"></div>

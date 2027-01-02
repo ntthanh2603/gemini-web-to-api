@@ -6,8 +6,9 @@ A minimal Manifest V3 Chrome extension for **1-Click account switching** against
 
 - **1-Click Push**: Switches the running server to the exact Google account of the currently active `gemini.google.com` tab (no background worker, no auto-push).
 - **Multi-login slot support (`#1`, `#2`, `#3`, ...)**: Detects the active tab's Google multi-login slot and sends `{ cookies, auth_user }` to `POST /admin/cookies`. Non-Gemini tabs disable switching to prevent accidental slot mismatches.
-- **Live account status**: Displays a color-coded status chip (`<account_id> • #N`) — green when connected, red on errors (`Rate limited (429)`, `Auth failed`, `HTTP 4xx/5xx`), gray when neutral (`Offline`, `Set API Key`) — alongside the active account email returned by the server.
-- **Re-sync & rate-limit protection**: Computes a local 12-char SHA-256 fingerprint of the active tab's `__Secure-1PSID` via Web Crypto and shows `Re-sync This Account (#N)` when the server already uses that session, so an expired session can be refreshed; the server skips the push if the session is still healthy. Also guards against double-clicks and reports `HTTP 429` cleanly.
+- **Live session health & silent re-sync**: Displays a calm green/red/gray status chip (`<account_id> • #N`) — green when healthy (silently unlocking `Re-sync This Account (#N)` if the browser session rotated ahead of the server), red when expired (`Session expired • #N`, unlocking `Reconnect This Account`) or on errors (`Rate limited (429)`, `Auth failed`, `HTTP 4xx/5xx`), and gray when neutral (`Offline`, `Set API Key`) — alongside the active account email returned by the server.
+- **On-demand `Check` button**: Click **Check** next to `Server Active` to trigger a single rate-limited live verification (`POST /admin/cookies/check`) against Google whenever you suspect the server session has expired.
+- **Duplicate-push & rate-limit protection**: Computes local 12-char SHA-256 fingerprints via Web Crypto, locks the primary button as `Already Active (#N)` when healthy and in sync, silently unlocks `Re-sync This Account (#N)` when rotated or `Reconnect This Account` when expired, guards against double-clicks, and reports `HTTP 429` cleanly.
 - **5-minute model cache**: Caches `/openai/v1/models` in `chrome.storage.local` for 5 minutes and only refreshes when expired, when the account changes, or immediately after a switch.
 
 ## Permissions
@@ -31,5 +32,5 @@ No `background.js` service worker is included, and no data is sent anywhere exce
 
 1. Open the `gemini.google.com` tab for the account you want the server to use (`#1`, `#2`, `#3`, ...).
 2. Click the **GWeb Account Switch** icon.
-3. Click **Switch to This Account**.
-4. Once the server verifies the session with Google, the status chip turns green and shows the active account email and ID.
+3. Click **Switch to This Account** (or **Re-sync This Account (#N)** / **Reconnect This Account** when rotated or expired).
+4. Use **Check** next to `Server Active` at any time to verify the live server session on demand.
