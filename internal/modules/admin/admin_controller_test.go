@@ -394,6 +394,140 @@ func TestAdminAuthUserSwapAndValidation(t *testing.T) {
 	}
 }
 
+func TestAdminCheckEndpointAuthAndDisabled(t *testing.T) {
+	disabled := newHarness(t, "", nil)
+	status, _ := disabled.do(t, http.MethodPost, adminPath+"/check", "", true)
+	if status != http.StatusNotFound {
+		t.Fatalf("POST /admin/cookies/check when disabled = %d, want 404", status)
+	}
+
+	h := newHarness(t, testAPIKey, nil)
+	status, _ = h.do(t, http.MethodPost, adminPath+"/check", "", false)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("POST /admin/cookies/check without token = %d, want 401", status)
+	}
+	if h.checkHits != 0 {
+		t.Fatalf("session checks = %d, want 0", h.checkHits)
+	}
+}
+
+func TestAdminCheckSessionHealthyExpiredAndNetworkError(t *testing.T) {
+	var checkErr error
+	h := newHarness(t, testAPIKey, func(_ context.Context, _ string) error {
+		return checkErr
+	})
+
+	// 1. Healthy check returns 200 with healthy=true, psidts_fingerprint, and last_checked_at.
+	status, body := h.do(t, http.MethodPost, adminPath+"/check", "", true)
+	if status != http.StatusOK {
+		t.Fatalf("healthy check status = %d, want 200 (body %s)", status, body)
+	}
+	got := decodeMap(t, body)
+	if got["healthy"] != true {
+		t.Fatalf("healthy = %v, want true", got["healthy"])
+	}
+	sum := sha256.Sum256([]byte(testPSIDTS))
+	wantTS := hex.EncodeToString(sum[:])[:12]
+	if got["psidts_fingerprint"] != wantTS {
+		t.Fatalf("psidts_fingerprint = %v, want %q", got["psidts_fingerprint"], wantTS)
+	}
+	if got["last_error"] != "" {
+		t.Fatalf("last_error = %v, want empty", got["last_error"])
+	}
+	if got["last_checked_at"] == "" {
+		t.Fatalf("last_checked_at is empty, want RFC3339 timestamp")
+	}
+
+	// 2. Transient network failure returns 502 and preserves healthy=true.
+	checkErr = errors.New("failed to reach gemini app: dial timeout")
+	status, body = h.do(t, http.MethodPost, adminPath+"/check", "", true)
+	if status != http.StatusBadGateway {
+		t.Fatalf("network error check status = %d, want 502 (body %s)", status, body)
+	}
+	_, getBody := h.do(t, http.MethodGet, adminPath, "", true)
+	if decodeMap(t, getBody)["healthy"] != true {
+		t.Fatalf("GET healthy after transient error = %v, want true", decodeMap(t, getBody)["healthy"])
+	}
+
+	// 3. Google rejection marks session unhealthy (200 with healthy=false + sanitized last_error).
+	checkErr = errRejected
+	status, body = h.do(t, http.MethodPost, adminPath+"/check", "", true)
+	if status != http.StatusOK {
+		t.Fatalf("expired check status = %d, want 200 (body %s)", status, body)
+	}
+	got = decodeMap(t, body)
+	if got["healthy"] != false {
+		t.Fatalf("healthy = %v, want false", got["healthy"])
+	}
+	if got["last_error"] != "cookies rejected by Google" {
+		t.Fatalf("last_error = %v, want %q", got["last_error"], "cookies rejected by Google")
+	}
+
+	// GET /admin/cookies reflects unhealthy state without calling Google again.
+	hitsBeforeGet := h.checkHits
+	status, getBody = h.do(t, http.MethodGet, adminPath, "", true)
+	if status != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", status)
+	}
+	if decodeMap(t, getBody)["healthy"] != false {
+		t.Fatalf("GET healthy = %v, want false", decodeMap(t, getBody)["healthy"])
+	}
+	if h.checkHits != hitsBeforeGet {
+		t.Fatalf("GET triggered a Google check (%d -> %d)", hitsBeforeGet, h.checkHits)
+	}
+}
+
+func TestAdminCheckEndpointIsRateLimited(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cfg := &configs.Config{
+		Gemini: configs.GeminiConfig{
+			Cookies:         "NID=extra; __Secure-1PSID=" + testPSID + "; __Secure-1PSIDTS=" + testPSIDTS,
+			Secure1PSID:     testPSID,
+			Secure1PSIDTS:   testPSIDTS,
+			CookieAPIKey:    testAPIKey,
+			RefreshInterval: 60,
+			MaxRetries:      1,
+		},
+		RateLimit: configs.RateLimitConfig{
+			Enabled:     true,
+			MaxRequests: 1,
+			WindowMs:    60_000,
+		},
+	}
+
+	client := providers.NewClientWithSessionValidator(cfg, zap.NewNop(), func(context.Context, string) error {
+		return nil
+	})
+	app := server.NewGeminiWebToAPI(zap.NewNop(), cfg)
+	NewController(client, cfg, zap.NewNop()).Register(app)
+
+	doReq := func(method, path string) int {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		resp, err := app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Authenticated GET /admin/cookies remains exempt from rate limiting.
+	for i := 0; i < 3; i++ {
+		if code := doReq(http.MethodGet, adminPath); code != http.StatusOK {
+			t.Fatalf("GET #%d = %d, want 200 (exempt)", i+1, code)
+		}
+	}
+
+	// POST /admin/cookies/check is subject to the global rate limiter.
+	if code := doReq(http.MethodPost, adminPath+"/check"); code != http.StatusOK {
+		t.Fatalf("first POST /check = %d, want 200", code)
+	}
+	if code := doReq(http.MethodPost, adminPath+"/check"); code != http.StatusTooManyRequests {
+		t.Fatalf("second POST /check = %d, want 429", code)
+	}
+}
+
 func decodeMap(t *testing.T, body []byte) map[string]any {
 	t.Helper()
 	var out map[string]any

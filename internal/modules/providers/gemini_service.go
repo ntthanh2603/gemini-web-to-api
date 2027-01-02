@@ -41,11 +41,13 @@ type Client struct {
 	buildLabel             string
 	sessionID              string
 	language               string
-	accountID              string // short SHA-256 hex of stable Google account ID (Gaia ID or email)
-	accountEmail           string // best-effort account email from WIZ_global_data; never logged
-	generationID           string // client session UUID used in model-selection headers
+	accountID              string       // short SHA-256 hex of stable Google account ID (Gaia ID or email)
+	accountEmail           string       // best-effort account email from WIZ_global_data; never logged
+	generationID           string       // client session UUID used in model-selection headers
 	mu                     sync.RWMutex // protects session fields and cachedModels
 	healthy                bool
+	lastError              string
+	lastCheckedAt          time.Time
 	log                    *zap.Logger
 
 	autoRefresh      bool
@@ -461,6 +463,8 @@ func (c *Client) refreshSessionToken(ctx context.Context) error {
 	c.accountEmail = accountEmail
 	c.cachedModels = models
 	c.healthy = true
+	c.lastError = ""
+	c.lastCheckedAt = time.Now()
 	c.mu.Unlock()
 
 	c.log.Info("Refreshed available models from Gemini Web", zap.Strings("models", c.ListModelsIDs()))
@@ -486,6 +490,14 @@ func (c *Client) startAutoRefresh() {
 			)
 			c.mu.Lock()
 			c.healthy = healthy
+			c.lastCheckedAt = time.Now()
+			if healthy {
+				c.lastError = ""
+			} else if sessionErr != nil {
+				c.lastError = sanitizeSessionError(sessionErr)
+			} else if rotateErr != nil {
+				c.lastError = sanitizeSessionError(rotateErr)
+			}
 			c.mu.Unlock()
 			c.sessionMu.Unlock()
 

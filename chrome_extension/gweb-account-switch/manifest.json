@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GWeb Account Switch",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "1-Click account switcher for a local gemini-web-to-api server.",
   "incognito": "split",
   "permissions": [

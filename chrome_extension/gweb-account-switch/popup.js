@@ -5,6 +5,7 @@ const MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
 const serverDot = document.getElementById("serverDot");
 const serverPill = document.getElementById("serverPill");
 const tabBadge = document.getElementById("tabBadge");
+const checkBtn = document.getElementById("checkBtn");
 const serverChip = document.getElementById("serverChip");
 const serverActiveEmail = document.getElementById("serverActiveEmail");
 const modelsList = document.getElementById("modelsList");
@@ -24,12 +25,18 @@ let currentConfig = {
 let sessionHeader = "";
 let sessionReady = false;
 let tabPsidHash = "";
+let tabPsidtsHash = "";
 let currentTabIsGemini = false;
 let currentTabAuthUser = "";
 let serverOk = false;
+let serverState = null;
 let serverFingerprint = "";
+let serverPsidtsFingerprint = "";
 let serverAuthUser = "";
+let serverHealthy = true;
+let serverLastError = "";
 let isSwitching = false;
+let isChecking = false;
 let modelsCache = {
   models: [],
   fetchedAt: 0,
@@ -51,7 +58,14 @@ function formatAccountNumber(authUser) {
   return `#${idx + 1}`;
 }
 
-// Matches server cookieFingerprint(): lowercase hex of SHA-256(psid), first 12 chars.
+// Scrub internal implementation terms from user-facing messages.
+function formatUserError(raw) {
+  const cleaned = String(raw || "").trim();
+  if (!cleaned) return "";
+  return cleaned.replace(/\bcookies?\b/gi, (m) => (m[0] === "C" ? "Session" : "session"));
+}
+
+// Matches server cookieFingerprint(): lowercase hex of SHA-256(value), first 12 chars.
 async function computeShortSha256(value) {
   if (!value) return "";
   const cleaned = String(value).trim().replace(/^"|"$/g, "");
@@ -91,7 +105,11 @@ async function detectActiveTabSlot() {
     currentTabIsGemini = false;
     currentTabAuthUser = "";
   }
-  updateSwitchState();
+  if (serverState) {
+    renderServerActive(serverState);
+  } else {
+    updateSwitchState();
+  }
 }
 
 function normalizeUrl(url) {
@@ -138,18 +156,49 @@ function isAlreadyActive() {
   );
 }
 
+function hasLocalSessionDrift() {
+  return (
+    serverOk &&
+    serverHealthy &&
+    Boolean(tabPsidHash) &&
+    Boolean(serverFingerprint) &&
+    tabPsidHash === serverFingerprint &&
+    Boolean(tabPsidtsHash) &&
+    Boolean(serverPsidtsFingerprint) &&
+    tabPsidtsHash !== serverPsidtsFingerprint
+  );
+}
+
 function updateSwitchState() {
+  checkBtn.disabled = isChecking || isSwitching || !currentConfig.apiKey || !serverOk;
+  checkBtn.textContent = isChecking ? "Checking..." : "Check";
+
   if (isSwitching) {
     switchBtn.disabled = true;
     switchBtn.textContent = "Switching...";
     return;
   }
-  // The status endpoint does not report session health, so a matching session can
-  // still be expired: keep re-pushing possible (the server no-ops if it is healthy).
-  switchBtn.textContent = isAlreadyActive()
-    ? `Re-sync This Account (${formatAccountNumber(currentTabAuthUser)})`
-    : "Switch to This Account";
-  switchBtn.disabled = !(sessionReady && currentTabIsGemini && currentConfig.apiKey);
+
+  const canPush = Boolean(sessionReady && currentTabIsGemini && currentConfig.apiKey);
+
+  if (isAlreadyActive()) {
+    if (!serverHealthy) {
+      switchBtn.textContent = "Reconnect This Account";
+      switchBtn.disabled = !canPush;
+      return;
+    }
+    if (hasLocalSessionDrift()) {
+      switchBtn.textContent = `Re-sync This Account (${formatAccountNumber(currentTabAuthUser)})`;
+      switchBtn.disabled = !canPush;
+      return;
+    }
+    switchBtn.textContent = `Already Active (${formatAccountNumber(currentTabAuthUser)})`;
+    switchBtn.disabled = true;
+    return;
+  }
+
+  switchBtn.textContent = "Switch to This Account";
+  switchBtn.disabled = !canPush;
 }
 
 function formatShortId(raw) {
@@ -172,20 +221,30 @@ function formatRelativeTime(iso) {
 
 function setServerEmpty(chipText, tone = "muted") {
   serverOk = false;
+  serverState = null;
   serverFingerprint = "";
+  serverPsidtsFingerprint = "";
   serverAuthUser = "";
+  serverHealthy = true;
+  serverLastError = "";
   serverChip.textContent = chipText;
   serverChip.className = `chip chip-id chip-${tone}`;
   serverChip.title = "";
   serverActiveEmail.textContent = "";
   serverActiveEmail.title = "";
-  serverActiveEmail.classList.add("hidden");
+  serverActiveEmail.className = "active-email hidden";
   updateSwitchState();
 }
 
 function renderServerActive(state) {
+  serverState = state || null;
   serverFingerprint = state && state.hash ? String(state.hash).trim().toLowerCase() : "";
+  serverPsidtsFingerprint = state && state.psidtsHash
+    ? String(state.psidtsHash).trim().toLowerCase()
+    : "";
   serverAuthUser = state ? normalizeAuthUser(state.authUser) : "";
+  serverHealthy = state && typeof state.healthy === "boolean" ? state.healthy : true;
+  serverLastError = state && state.lastError ? formatUserError(state.lastError) : "";
   serverOk = Boolean(serverFingerprint);
 
   const accountId = state && state.accountId ? String(state.accountId).trim().toLowerCase() : "";
@@ -193,16 +252,25 @@ function renderServerActive(state) {
   const slotLabel = formatAccountNumber(serverAuthUser);
   const displayId = formatShortId(accountId || serverFingerprint);
 
-  serverChip.textContent = displayId && displayId !== "—"
-    ? `${displayId} • ${slotLabel}`
-    : slotLabel;
-  serverChip.className = "chip chip-id chip-ok";
-  serverChip.title = accountId || serverFingerprint || slotLabel;
+  if (!serverHealthy) {
+    serverDot.className = "dot dot-err";
+    serverChip.textContent = `Session expired • ${slotLabel}`;
+    serverChip.className = "chip chip-id chip-err";
+    serverChip.title = serverLastError || "Active server session expired";
+    serverActiveEmail.className = "active-email active-email-err";
+  } else {
+    serverDot.className = "dot dot-ok";
+    serverChip.textContent = displayId && displayId !== "—"
+      ? `${displayId} • ${slotLabel}`
+      : slotLabel;
+    serverChip.className = "chip chip-id chip-ok";
+    serverChip.title = accountId || serverFingerprint || slotLabel;
+    serverActiveEmail.className = "active-email";
+  }
 
   const primaryText = accountEmail || `Account ${slotLabel}`;
   serverActiveEmail.textContent = primaryText;
   serverActiveEmail.title = accountEmail || `${primaryText} (${displayId})`;
-  serverActiveEmail.classList.remove("hidden");
   updateSwitchState();
 }
 
@@ -234,6 +302,27 @@ function extractRawFingerprint(info) {
     info.hash ||
     "";
   return raw ? String(raw).trim() : "";
+}
+
+function extractPsidtsFingerprint(info) {
+  if (!info || typeof info !== "object") return "";
+  const raw = info.psidts_fingerprint || "";
+  return raw ? String(raw).trim().toLowerCase() : "";
+}
+
+function buildStateFromPayload(info, fallbackHash = "", fallbackAuthUser = "") {
+  return {
+    hash: extractRawFingerprint(info) || fallbackHash,
+    psidtsHash: extractPsidtsFingerprint(info),
+    authUser:
+      info && info.auth_user !== undefined
+        ? normalizeAuthUser(info.auth_user)
+        : fallbackAuthUser,
+    accountId: info && info.account_id ? String(info.account_id).trim().toLowerCase() : "",
+    accountEmail: info && info.account_email ? String(info.account_email).trim() : "",
+    healthy: info && typeof info.healthy === "boolean" ? info.healthy : true,
+    lastError: info && info.last_error ? String(info.last_error).trim() : ""
+  };
 }
 
 async function readBrowserSession() {
@@ -299,13 +388,16 @@ async function readBrowserSession() {
     }
 
     const psidEntry = byName.get("__Secure-1PSID");
-    const hasPsidts = byName.has("__Secure-1PSIDTS");
+    const psidtsEntry = byName.get("__Secure-1PSIDTS");
 
-    if (psidEntry && hasPsidts) {
+    if (psidEntry && psidtsEntry) {
       sessionHeader = Array.from(byName.entries())
         .map(([k, c]) => `${k}=${c.value}`)
         .join("; ");
-      tabPsidHash = await computeShortSha256(psidEntry.value);
+      [tabPsidHash, tabPsidtsHash] = await Promise.all([
+        computeShortSha256(psidEntry.value),
+        computeShortSha256(psidtsEntry.value)
+      ]);
       sessionReady = true;
       if (currentTabIsGemini) {
         const slot = formatAccountNumber(currentTabAuthUser);
@@ -323,6 +415,7 @@ async function readBrowserSession() {
     } else {
       sessionHeader = "";
       tabPsidHash = "";
+      tabPsidtsHash = "";
       sessionReady = false;
       tabBadge.textContent = "Sign in required";
       tabBadge.className = "badge badge-err";
@@ -331,11 +424,16 @@ async function readBrowserSession() {
   } catch (err) {
     sessionReady = false;
     tabPsidHash = "";
+    tabPsidtsHash = "";
     tabBadge.textContent = "Session read error";
     tabBadge.className = "badge badge-err";
     showMessage(`Session read error: ${err.message}`, "err");
   }
-  updateSwitchState();
+  if (serverState) {
+    renderServerActive(serverState);
+  } else {
+    updateSwitchState();
+  }
 }
 
 function makeModelsAccountKey(state) {
@@ -388,19 +486,15 @@ async function refreshServerStatus(forceModels = false) {
         label = "Rate limited (429)";
       } else if (statusRes.status === 401 || statusRes.status === 403) {
         label = "Auth failed";
+      } else if (statusRes.status === 503) {
+        label = "No active session";
       }
       setServerEmpty(label, "err");
       return null;
     }
 
     const info = await statusRes.json();
-    serverDot.className = "dot dot-ok";
-    const state = {
-      hash: extractRawFingerprint(info),
-      authUser: normalizeAuthUser(info.auth_user),
-      accountId: info.account_id ? String(info.account_id).trim().toLowerCase() : "",
-      accountEmail: info.account_email ? String(info.account_email).trim() : ""
-    };
+    const state = buildStateFromPayload(info);
     renderServerActive(state);
 
     const updatedAt = info.updated_at || info.last_updated || info.lastUpdate;
@@ -424,8 +518,64 @@ async function refreshServerStatus(forceModels = false) {
   }
 }
 
+async function checkServerSession() {
+  if (isChecking || isSwitching || !currentConfig.apiKey || !serverOk) return;
+  clearMessage();
+  isChecking = true;
+  updateSwitchState();
+
+  try {
+    const res = await fetch(`${currentConfig.serverUrl}/admin/cookies/check`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${currentConfig.apiKey}` }
+    });
+
+    const text = await res.text();
+    let payload = {};
+    try {
+      payload = text ? JSON.parse(text) : {};
+    } catch {
+      payload = { raw: text };
+    }
+
+    if (res.status === 429) {
+      showMessage("Rate limited — wait a few seconds and try again.", "err");
+    } else if (res.status === 401 || res.status === 403) {
+      showMessage("Auth failed — check Admin API Key in Settings.", "err");
+    } else if (res.status === 503) {
+      serverDot.className = "dot dot-err";
+      setServerEmpty("No active session", "err");
+      showMessage("No active session on server.", "err");
+    } else if (!res.ok) {
+      const errMsg = formatUserError(payload.error || payload.message || `HTTP ${res.status}`);
+      showMessage(`Check failed: ${errMsg}`, "err");
+    } else {
+      const nextState = buildStateFromPayload(payload);
+      renderServerActive(nextState);
+      const slot = formatAccountNumber(nextState.authUser);
+
+      if (nextState.healthy) {
+        showMessage(`Session is healthy (${slot}).`, "ok");
+      } else {
+        const reason = formatUserError(nextState.lastError);
+        showMessage(
+          reason
+            ? `Session expired (${slot}): ${reason}.`
+            : `Session expired (${slot}). Click Reconnect to refresh.`,
+          "err"
+        );
+      }
+    }
+  } catch (err) {
+    showMessage(`Cannot reach server: ${err.message}`, "err");
+  } finally {
+    isChecking = false;
+    updateSwitchState();
+  }
+}
+
 async function switchAccount() {
-  if (isSwitching) return;
+  if (isSwitching || isChecking) return;
   clearMessage();
   if (!sessionReady || !sessionHeader) {
     showMessage("Sign in to gemini.google.com first.", "err");
@@ -443,7 +593,6 @@ async function switchAccount() {
 
   isSwitching = true;
   updateSwitchState();
-  const targetSlot = formatAccountNumber(currentTabAuthUser);
 
   try {
     const res = await fetch(`${currentConfig.serverUrl}/admin/cookies`, {
@@ -469,25 +618,15 @@ async function switchAccount() {
     if (res.status === 429) {
       showMessage("Rate limited — wait a few seconds and try again.", "err");
     } else if (!res.ok) {
-      const errMsg = payload.error || payload.message || `HTTP ${res.status}`;
+      const errMsg = formatUserError(payload.error || payload.message || `HTTP ${res.status}`);
       showMessage(`Failed: ${errMsg}`, "err");
     } else {
       await chrome.storage.local.set({ lastSyncAt: new Date().toISOString() });
 
-      const nextState = {
-        hash: extractRawFingerprint(payload) || tabPsidHash,
-        authUser:
-          payload.auth_user !== undefined
-            ? normalizeAuthUser(payload.auth_user)
-            : currentTabAuthUser,
-        accountId: payload.account_id
-          ? String(payload.account_id).trim().toLowerCase()
-          : "",
-        accountEmail: payload.account_email
-          ? String(payload.account_email).trim()
-          : ""
-      };
-      serverDot.className = "dot dot-ok";
+      const nextState = buildStateFromPayload(payload, tabPsidHash, currentTabAuthUser);
+      if (!nextState.psidtsHash && tabPsidtsHash) {
+        nextState.psidtsHash = tabPsidtsHash;
+      }
       renderServerActive(nextState);
       lastSync.textContent = payload.updated_at
         ? formatRelativeTime(payload.updated_at)
@@ -549,6 +688,7 @@ saveSettingsBtn.addEventListener("click", async () => {
   await refreshServerStatus();
 });
 
+checkBtn.addEventListener("click", checkServerSession);
 switchBtn.addEventListener("click", switchAccount);
 
 async function init() {
